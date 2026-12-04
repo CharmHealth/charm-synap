@@ -20,6 +20,22 @@ from synap.types import MemoryEdge, MemoryNode, MemoryType
 __all__ = ["PersistentGraph", "compute_decay_score"]
 
 
+def _accepts_tenant_kwarg(func: Any) -> bool:
+    """Whether a duck-typed backend hook (e.g. ``decay_all_scores``) takes ``tenant``.
+
+    Lets ``decay_all`` call a backend's optional hook with the new keyword
+    only when it is actually there, instead of raising a ``TypeError`` for a
+    custom backend still on the pre-tenancy signature.
+    """
+    try:
+        params = inspect.signature(func).parameters.values()
+    except (TypeError, ValueError):
+        return True
+    return any(
+        p.name == "tenant" or p.kind is inspect.Parameter.VAR_KEYWORD for p in params
+    )
+
+
 def _as_dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
@@ -164,7 +180,18 @@ class PersistentGraph:
         )
 
     async def tenants(self) -> list[str]:
-        """Every tenant that owns at least one node in the backend."""
+        """Every tenant that owns at least one node in the backend.
+
+        A scoped graph only ever sees its own namespace, so it reports only
+        itself (if it owns any nodes) rather than every tenant in the shared
+        backend. ``consolidate_tenants()`` relies on the full listing staying
+        available from the unscoped root.
+        """
+        if self._tenant is not None:
+            count = await self._call(
+                self._backend.node_count, None, tenant=self._tenant
+            )
+            return [self._tenant] if count else []
         return await self._call(self._backend.list_tenants)
 
     def _visible(self, d: dict[str, Any] | None) -> bool:
@@ -191,9 +218,26 @@ class PersistentGraph:
         d = await self._call(self._backend.load_node, node_id)
         return d if self._visible(d) else None
 
+    async def _check_not_foreign(self, node_id: str) -> None:
+        """Raise if a differently-tenanted node already owns this id.
+
+        ``_stamp`` only sees the caller's in-memory ``node.tenant``; every
+        bundled backend upserts a node by id, so without this a fresh
+        ``MemoryNode(id=...)`` write would silently overwrite another
+        tenant's stored row of the same id instead of raising, as
+        ``MemoryGraph.add_node`` does for the in-memory backend.
+        """
+        existing = await self._call(self._backend.load_node, node_id)
+        if existing is not None and existing.get("tenant") != self._tenant:
+            raise TenantMismatchError(
+                f"node {node_id!r} belongs to a different tenant; "
+                "refusing to overwrite it"
+            )
+
     # --- Node operations ---
 
     async def add_node(self, node: MemoryNode) -> str:
+        await self._check_not_foreign(node.id)
         await self._call(self._backend.save_node, self._stamp(node))
         node.tenant = self._tenant
         return node.id
@@ -207,6 +251,8 @@ class PersistentGraph:
         write_batch — the in-memory graph and any future minimal backend.
         """
         node_dicts = [self._stamp(n) for n in nodes]
+        for n in nodes:
+            await self._check_not_foreign(n.id)
         batch_ids = {n.id for n in nodes}
         for edge in edges:
             for end in (edge.source_id, edge.target_id):
@@ -346,15 +392,22 @@ class PersistentGraph:
 
     async def decay_all(self) -> None:
         # Server-side path: single Cypher SET, no data leaves the DB
-        if hasattr(self._backend, "decay_all_scores"):
+        decay_hook = getattr(self._backend, "decay_all_scores", None)
+        if decay_hook is not None:
             now_ms = int(datetime.now(UTC).timestamp() * 1000)
-            await self._call(
-                self._backend.decay_all_scores,
-                self._utility_decay_rate,
-                now_ms,
-                tenant=self._tenant,
-            )
-            return
+            if _accepts_tenant_kwarg(decay_hook):
+                await self._call(
+                    decay_hook, self._utility_decay_rate, now_ms, tenant=self._tenant
+                )
+                return
+            if self._tenant is None:
+                # A custom backend's hook predates the tenant keyword (the
+                # pre-PR KuzuBackend signature). Calling it with no filter is
+                # only safe from the unscoped root — from a scoped graph it
+                # would decay every tenant's scores, not just this one, so
+                # fall through to the per-tenant query_nodes path instead.
+                await self._call(decay_hook, self._utility_decay_rate, now_ms)
+                return
 
         # Fallback for backends without server-side decay
         now = datetime.now(UTC)

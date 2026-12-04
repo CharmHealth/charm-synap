@@ -187,9 +187,6 @@ class PostgresBackend:
         self._prefix = table_prefix
         self._nodes = f"{table_prefix}nodes"
         self._edges = f"{table_prefix}edges"
-        # Set by init(): whether pgvector supports iterative index scans
-        # (0.8.0+). See similarity_search for why a tenant filter needs them.
-        self._iterative_scan = False
 
     async def init(self) -> None:
         """Create tables and indexes. Idempotent — safe to call on every startup."""
@@ -241,10 +238,6 @@ class PostgresBackend:
                     "the server package if the installed version is already "
                     "the newest available."
                 ) from exc
-            version = await conn.fetchval(
-                "SELECT extversion FROM pg_extension WHERE extname = 'vector'"
-            )
-            self._iterative_scan = _version_at_least(version, (0, 8))
 
     # --- Node operations ---
 
@@ -516,28 +509,39 @@ class PostgresBackend:
             conditions.append(tenant_cond)
         params.append(limit)
 
-        sql = f"""
-            SELECT {_node_columns()},
-                   1 - (embedding <=> $1::vector) AS similarity
-            FROM {self._nodes}
-            WHERE {" AND ".join(conditions)}
-            ORDER BY embedding <=> $1::vector
-            LIMIT ${len(params)}
-        """
+        if tenant_cond:
+            # The hnsw index returns its ef_search nearest candidates (default
+            # 40) and the WHERE filters those afterwards. For a tenant that
+            # owns a small share of the table, most or all candidates belong
+            # to someone else and the search comes back short or empty, even
+            # though matching rows exist — true regardless of pgvector's
+            # iterative-scan support, which still caps at hnsw.max_scan_tuples
+            # (default 20000). Filtering to the tenant's rows first (served
+            # by idx_{prefix}nodes_tenant_type) and ranking only those is
+            # exact, not an approximation of the whole table's ANN index.
+            # Isolation holds either way; this is about recall.
+            sql = f"""
+                WITH candidates AS MATERIALIZED (
+                    SELECT * FROM {self._nodes}
+                    WHERE {" AND ".join(conditions)}
+                )
+                SELECT {_node_columns()},
+                       1 - (embedding <=> $1::vector) AS similarity
+                FROM candidates
+                ORDER BY embedding <=> $1::vector
+                LIMIT ${len(params)}
+            """
+        else:
+            sql = f"""
+                SELECT {_node_columns()},
+                       1 - (embedding <=> $1::vector) AS similarity
+                FROM {self._nodes}
+                WHERE {" AND ".join(conditions)}
+                ORDER BY embedding <=> $1::vector
+                LIMIT ${len(params)}
+            """
         async with self._pool.acquire() as conn:
-            if tenant_cond and self._iterative_scan:
-                # The hnsw index returns its ef_search nearest candidates
-                # (default 40) and the WHERE filters those afterwards. For a
-                # tenant that owns a small share of the table, most or all
-                # candidates belong to someone else and the search comes back
-                # short or empty, though matching rows exist. Iterative scans
-                # (pgvector 0.8.0+) keep pulling candidates until the LIMIT is
-                # met. Isolation holds either way; this is about recall.
-                async with conn.transaction():
-                    await conn.execute("SET LOCAL hnsw.iterative_scan = strict_order")
-                    rows = await conn.fetch(sql, *params)
-            else:
-                rows = await conn.fetch(sql, *params)
+            rows = await conn.fetch(sql, *params)
         return [_row_to_node(r) for r in rows]
 
     # --- Graph traversal via recursive CTE ---
@@ -611,17 +615,6 @@ class PostgresBackend:
 
 
 # --- Helpers ---
-
-
-def _version_at_least(version: str | None, minimum: tuple[int, ...]) -> bool:
-    """Compare a dotted extension version ("0.8.0") against ``minimum``."""
-    if not version:
-        return False
-    parts: list[int] = []
-    for piece in version.split("."):
-        digits = "".join(ch for ch in piece if ch.isdigit())
-        parts.append(int(digits) if digits else 0)
-    return tuple(parts) >= minimum
 
 
 def _format_vector(embedding: list[float]) -> str:

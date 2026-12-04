@@ -476,10 +476,17 @@ class CognitiveMemory:
         if self._domain_factory is not None:
             domain = self._domain_factory(graph)
         elif type(self._domain) is SemanticMemory:
+            # The root domain's own providers, not self._embedder/self._llm:
+            # those are this facade's constructor arguments, which can differ
+            # from what the domain itself was built with (e.g. a root built
+            # with llm_provider=None on the domain but an LLM on the facade).
+            # Using the facade's would make a scoped instance behave
+            # differently from the root it was scoped from — e.g. running
+            # contradiction checks the root never runs.
             domain = SemanticMemory(
                 graph=graph,
-                embedding_provider=self._embedder,
-                llm_provider=self._llm,
+                embedding_provider=self._domain._embedder,
+                llm_provider=self._domain._llm,
             )
         else:
             # Reusing the root domain would read and write the untenanted

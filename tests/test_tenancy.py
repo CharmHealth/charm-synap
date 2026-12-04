@@ -163,6 +163,13 @@ async def test_tenants_lists_owners(root):
     assert await root.tenants() == ["A", "B"]
 
 
+async def test_scoped_tenants_sees_only_its_own(root):
+    a, b = await _populate(root)
+    assert await a.tenants() == ["A"]
+    assert await b.tenants() == ["B"]
+    assert await root.scoped("C").tenants() == []
+
+
 # --- Writes -----------------------------------------------------------------
 
 
@@ -246,6 +253,26 @@ async def _record(memory: CognitiveMemory, n: int, outcome=EpisodeOutcome.SUCCES
             )
         )
     return ids
+
+
+async def test_scoped_domain_uses_root_domains_own_providers(root):
+    """scoped() must build the scoped SemanticMemory from the root domain's
+    own embedder/LLM, not the facade's constructor arguments -- the two can
+    differ (e.g. a root domain built with no llm_provider so the root never
+    runs contradiction checks, but an LLM given to the facade for other
+    purposes), and a scoped instance must behave exactly like the root it was
+    scoped from."""
+    domain_embedder = FakeEmbedder()
+    facade_llm = FakeLLM()
+    memory = CognitiveMemory(
+        domain=SemanticMemory(root, domain_embedder),  # no llm_provider
+        embedding_provider=domain_embedder,
+        llm_provider=facade_llm,
+        graph=root,
+    )
+    scoped = memory.scoped("A")
+    assert scoped.domain._embedder is domain_embedder
+    assert scoped.domain._llm is None
 
 
 async def test_facade_episodes_procedures_and_knowledge_isolated(root):

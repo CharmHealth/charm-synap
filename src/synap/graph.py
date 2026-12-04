@@ -65,7 +65,14 @@ class MemoryGraph:
         return view
 
     async def tenants(self) -> list[str]:
-        """Every tenant that owns at least one node."""
+        """Every tenant that owns at least one node.
+
+        A scoped view only ever sees its own namespace, so it reports only
+        itself (if it owns any nodes) rather than every tenant in the shared
+        storage.
+        """
+        if self._tenant is not None:
+            return [self._tenant] if self._visible_nodes() else []
         return sorted({n.tenant for n in self._nodes.values() if n.tenant is not None})
 
     def _visible(self, node: MemoryNode | None) -> TypeGuard[MemoryNode]:

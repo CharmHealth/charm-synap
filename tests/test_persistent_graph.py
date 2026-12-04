@@ -206,6 +206,95 @@ async def test_decay_all_server_side(pgraph: PersistentGraph):
     )
 
 
+class _LegacyDecayBackend:
+    """A fake sync backend whose ``decay_all_scores`` predates the ``tenant``
+    keyword (the pre-PR Kùzu signature), to prove ``decay_all`` degrades
+    gracefully instead of raising ``TypeError`` for it."""
+
+    def __init__(self) -> None:
+        self.nodes: dict[str, dict] = {}
+        self.decay_calls: list[tuple] = []
+
+    def save_node(self, node: dict) -> None:
+        self.nodes[node["id"]] = dict(node)
+
+    def save_edge(self, edge: dict) -> None:
+        pass
+
+    def load_node(self, node_id: str):
+        return self.nodes.get(node_id)
+
+    def load_edges(self, node_id: str, edge_type=None):
+        return []
+
+    def query_nodes(self, node_type=None, filters=None, limit=100, *, tenant=None):
+        from synap.tenancy import ALL_TENANTS
+
+        return [
+            n
+            for n in self.nodes.values()
+            if tenant is ALL_TENANTS or n.get("tenant") == tenant
+        ]
+
+    def list_tenants(self) -> list[str]:
+        return sorted({n["tenant"] for n in self.nodes.values() if n.get("tenant")})
+
+    def delete_node(self, node_id: str) -> None:
+        self.nodes.pop(node_id, None)
+
+    def delete_edge(self, edge_id: str) -> None:
+        pass
+
+    def node_count(self, node_type=None, *, tenant=None) -> int:
+        return len(self.query_nodes(node_type, tenant=tenant))
+
+    def edge_count(self, relation_type=None, *, tenant=None) -> int:
+        return 0
+
+    def similarity_search(self, embedding, node_type=None, limit=10, *, tenant=None):
+        return []
+
+    def traverse(self, start_id, edge_types=None, max_depth=2, max_nodes=50, *, tenant=None):
+        return []
+
+    def decay_all_scores(self, decay_rate: float, now_epoch_ms: int) -> None:
+        self.decay_calls.append((decay_rate, now_epoch_ms))
+
+
+async def test_decay_all_calls_legacy_hook_signature_from_root():
+    backend = _LegacyDecayBackend()
+    pg = PersistentGraph(backend=backend)
+    await pg.add_node(_node("n1"))
+
+    await pg.decay_all()
+
+    assert len(backend.decay_calls) == 1
+
+
+async def test_decay_all_falls_back_for_a_scoped_graph_on_a_legacy_hook():
+    """A scoped graph must not call a hook that can't take ``tenant``: doing
+    so would decay every tenant's scores, not just this one. It should fall
+    back to the per-node path instead, which does respect the tenant filter."""
+    from datetime import timedelta
+
+    backend = _LegacyDecayBackend()
+    root = PersistentGraph(backend=backend)
+    a = root.scoped("A")
+    n1 = _node("n1")
+    n1.last_accessed = n1.last_accessed - timedelta(hours=100)
+    n1.access_count = 25
+    await a.add_node(n1)
+
+    await a.decay_all()
+
+    assert backend.decay_calls == []
+    from synap.persistent_graph import compute_decay_score
+
+    expected = compute_decay_score(100.0, 25, a._utility_decay_rate)
+    result = await a.get_node("n1")
+    assert abs(result.utility_score - expected) < 1e-6
+
+
 def test_decay_formula_sync():
     """Python compute_decay_score matches expected values across a spread of inputs."""
     from synap.persistent_graph import compute_decay_score

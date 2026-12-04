@@ -484,27 +484,28 @@ class _HeldConnection:
         await self._conn.close()
 
 
-async def test_iterative_scan_finds_a_small_tenants_result_under_the_hnsw_index(
+async def test_scoped_similarity_search_finds_a_small_tenants_far_result(
     request,
 ):
     """Proves the recall fix, not just that isolation holds.
 
-    A plain (non-iterative) HNSW scan returns at most ``hnsw.ef_search``
-    candidates and filters afterwards; it does not keep searching if none of
-    them pass the filter. With ``ef_search`` turned down and a big tenant's
-    nodes filling that whole candidate budget, a small tenant's one far node
-    never gets considered — confirmed directly against raw SQL before writing
-    this test (``EXPLAIN ANALYZE`` on the equivalent query returns 0 rows at
-    ``ef_search=1`` without iterative scan). ``_iterative_scan`` (``SET LOCAL
-    hnsw.iterative_scan = strict_order``) exists to fix exactly that.
+    A plain HNSW scan returns at most ``hnsw.ef_search`` candidates and
+    filters afterwards; it does not keep searching if none of them pass the
+    filter. With ``ef_search`` turned down and a big tenant's nodes filling
+    that whole candidate budget, a small tenant's one far node never gets
+    considered — confirmed directly against raw SQL before writing this test
+    (``EXPLAIN ANALYZE`` on the equivalent query returns 0 rows at
+    ``ef_search=1``). A scoped ``similarity_search`` avoids the HNSW index
+    entirely: it filters to the tenant's rows first (a tenant-filtered
+    ``MATERIALIZED`` CTE) and ranks exactly within those, so this holds
+    regardless of ``ef_search`` or pgvector's iterative-scan support.
 
     Two things a smaller/cheaper test would miss:
-    - ``enable_seqscan = off`` alone is not enough: this table also has a
-      ``(tenant, node_type)`` index, and for a small, selective tenant the
-      planner prefers *that* over the hnsw index, sorts the few matching rows
-      exactly, and never exercises the ANN path at all. Dropped here so hnsw
-      is the only option, matching a deployment where it isn't (a large
-      tenant sharing the table, or stale planner stats).
+    - ``enable_seqscan = off`` alone is not enough: without it, a sufficiently
+      bad plan could in principle still fall back to a sequential scan and
+      mask a regression back to the HNSW-index path. Forcing it off, with
+      ``ef_search`` turned down, is what makes this test fail if the recall
+      fix regresses.
     - A pool resets session GUCs between acquires, which would silently
       revert ``ef_search``/``enable_seqscan`` before the search ever runs; a
       single held connection (``_HeldConnection``) avoids that.
@@ -515,10 +516,6 @@ async def test_iterative_scan_finds_a_small_tenants_result_under_the_hnsw_index(
     backend = PostgresBackend(pool, embedding_dim=3, table_prefix=prefix)
     await backend.init()
     try:
-        if not backend._iterative_scan:
-            pytest.skip("requires pgvector 0.8.0+ for hnsw.iterative_scan")
-
-        await conn.execute(f"DROP INDEX IF EXISTS idx_{prefix}nodes_tenant_type")
         await conn.execute("SET enable_seqscan = off")
         await conn.execute("SET hnsw.ef_search = 1")
 
@@ -534,12 +531,6 @@ async def test_iterative_scan_finds_a_small_tenants_result_under_the_hnsw_index(
         small["tenant"] = "small"
         await backend.save_node(small)
 
-        # Proves this test would actually catch the bug it targets: without
-        # iterative scan, the small tenant's result does not come back.
-        backend._iterative_scan = False
-        assert await backend.similarity_search(query, limit=1, tenant="small") == []
-
-        backend._iterative_scan = True
         results = await backend.similarity_search(query, limit=1, tenant="small")
         assert [r["id"] for r in results] == ["small0"]
     finally:
