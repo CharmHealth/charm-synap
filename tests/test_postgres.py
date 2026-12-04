@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import uuid
 
 import pytest
 
@@ -476,3 +477,58 @@ async def test_a_dimension_over_the_hnsw_limit_is_refused_at_construction(db: Po
 
     # The limit itself is allowed — the check is an upper bound, not an exclusion.
     PostgresBackend(db._pool, embedding_dim=HNSW_MAX_DIM, table_prefix="x_")
+
+
+# --- The caller's pool, configured the caller's way ---
+
+
+async def test_a_pool_with_a_raw_cursor_factory_still_works():
+    """The backend's queries must not run on the pool's cursor_factory.
+
+    An application moving off asyncpg may configure its pool with
+    AsyncRawCursor to keep its `$1` queries. conn.cursor() builds that class
+    whatever row_factory is passed, and a raw cursor sends this backend's
+    `%s` and `%(name)s` placeholders to the server unchanged. Covers both
+    init paths, since create_schema=False runs its own catalog queries.
+    """
+    from psycopg import AsyncRawCursor
+
+    prefix = f"raw_{uuid.uuid4().hex[:10]}_"
+    pool = await open_pool(DSN, cursor_factory=AsyncRawCursor)
+    try:
+        async with pool.connection() as conn:
+            # The pool really is configured the way the test claims.
+            assert conn.cursor_factory is AsyncRawCursor
+        backend = PostgresBackend(pool, embedding_dim=3, table_prefix=prefix)
+        await backend.init()
+        checked = PostgresBackend(
+            pool, embedding_dim=3, table_prefix=prefix, create_schema=False
+        )
+        await checked.init()
+
+        await backend.save_node(_make_node("n1", embedding=[1.0, 0.0, 0.0]))
+        await backend.save_node(_make_node("n2", embedding=[0.0, 1.0, 0.0]))
+        await backend.save_edge(_make_edge())
+        loaded = await backend.load_node("n1")
+        results = await backend.similarity_search([1.0, 0.0, 0.0], limit=1)
+        reached = await backend.traverse("n1")
+    finally:
+        async with pool.connection() as conn:
+            await conn.execute(f"DROP TABLE IF EXISTS {prefix}edges CASCADE")
+            await conn.execute(f"DROP TABLE IF EXISTS {prefix}nodes CASCADE")
+        await pool.close()
+
+    assert loaded is not None
+    assert loaded["metadata"] == {"tag": "test"}
+    assert [r["id"] for r in results] == ["n1"]
+    assert [r["id"] for r in reached] == ["n2"]
+
+
+async def test_close_leaves_the_callers_pool_open(db: PostgresBackend):
+    """The caller owns the pool and may share it, so the backend never closes it."""
+    await db.close()
+    async with db._pool.connection() as conn:
+        cur = await conn.execute("SELECT 1")
+        assert await cur.fetchone() == (1,)
+    await db.save_node(_make_node())
+    assert await db.load_node("n1") is not None

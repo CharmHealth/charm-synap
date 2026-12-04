@@ -192,9 +192,11 @@ await pool.open()
 backend = PostgresBackend(pool, embedding_dim=768)
 await backend.init()  # Creates tables (idempotent)
 graph = PersistentGraph(backend=backend)
+# ...
+await pool.close()  # on shutdown; backend.close() leaves the pool open
 ```
 
-The backend uses psycopg 3, so it also runs behind ProxySQL 3.0, which rejects asyncpg's protocol. If your application role can't run DDL, create the tables in your own migrations from `synap.backends.postgres.schema_sql(prefix, dim)` and pass `create_schema=False`. Then `init()` creates nothing; it checks that the tables, their columns and the embedding size match, and refuses to start otherwise.
+The pool is yours: the backend never opens or closes it, so you can share it with the rest of your application and close it yourself on shutdown. The backend uses psycopg 3, so it also runs behind ProxySQL 3.0, which rejects asyncpg's protocol. If your application role can't run DDL, create the tables in your own migrations from `synap.backends.postgres.schema_sql(prefix, dim)` and pass `create_schema=False`. Then `init()` creates nothing; it checks that the tables, their columns, the embedding size and the hnsw similarity index match, and refuses to start otherwise.
 
 | Backend | Graph traversal | Vector search | Persistence | Concurrency |
 |---|---|---|---|---|

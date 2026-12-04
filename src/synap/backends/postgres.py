@@ -162,9 +162,15 @@ class PostgresBackend:
         graph = PersistentGraph(backend=backend)
 
     The pool may be shared with the rest of the application, whatever its
-    settings: every query here asks for dict rows on its own cursor and runs
-    unprepared, and writes are committed whether or not the pool's
-    connections are in autocommit mode.
+    settings: every query here runs on a plain ``AsyncCursor`` that the
+    backend builds itself, so a ``cursor_factory`` or ``row_factory`` set on
+    the pool's connections never applies. Queries run unprepared, and writes
+    are committed whether or not the pool's connections are in autocommit
+    mode.
+
+    The caller owns the pool. The backend never opens or closes it, and
+    :meth:`close` leaves it open, so the caller closes the pool when the
+    application shuts down.
 
     Why psycopg and not asyncpg: some Postgres proxies, ProxySQL 3.0 among
     them, don't implement the extended protocol's Flush message, which asyncpg
@@ -201,18 +207,24 @@ class PostgresBackend:
         self._nodes = f"{table_prefix}nodes"
         self._edges = f"{table_prefix}edges"
 
+    # Both helpers build AsyncCursor directly rather than calling
+    # conn.cursor(). conn.cursor() always instantiates the connection's
+    # cursor_factory, and row_factory= changes only the row shape. A pool
+    # configured with AsyncRawCursor (asyncpg-style $1 placeholders) would
+    # then send every %s and %(name)s here to the server unchanged.
+
     @asynccontextmanager
     async def _cursor(self) -> AsyncIterator[AsyncCursor[DictRow]]:
         """A dict-row cursor on a pooled connection, for one operation."""
         async with self._pool.connection() as conn:
-            async with conn.cursor(row_factory=dict_row) as cur:
+            async with AsyncCursor(conn, row_factory=dict_row) as cur:
                 yield cur
 
     @asynccontextmanager
     async def _transaction(self) -> AsyncIterator[AsyncCursor[DictRow]]:
         """Like ``_cursor``, inside one transaction (rolled back on error)."""
         async with self._pool.connection() as conn, conn.transaction():
-            async with conn.cursor(row_factory=dict_row) as cur:
+            async with AsyncCursor(conn, row_factory=dict_row) as cur:
                 yield cur
 
     async def init(self) -> None:
@@ -278,23 +290,58 @@ class PostgresBackend:
 
     async def _check_schema(self) -> None:
         """Refuse to start against tables that aren't the ones this backend uses."""
+        names = {"nodes": self._nodes, "edges": self._edges}
         async with self._cursor() as cur:
+            # Each row is labeled by which configured name it matched, not by
+            # c.relname. to_regclass folds an unquoted name to lower case and
+            # resolves a schema-qualified one, so for a prefix like "Synap_"
+            # or "app.synap_" relname is not the string this backend holds.
             await cur.execute(
                 """
-                SELECT c.relname AS table_name, a.attname AS column_name,
+                SELECT CASE WHEN a.attrelid = to_regclass(%(nodes)s)
+                            THEN 'nodes' ELSE 'edges' END AS which,
+                       a.attname AS column_name,
                        format_type(a.atttypid, a.atttypmod) AS column_type
                 FROM pg_attribute a
-                JOIN pg_class c ON c.oid = a.attrelid
                 WHERE a.attrelid IN (to_regclass(%(nodes)s), to_regclass(%(edges)s))
                   AND a.attnum > 0 AND NOT a.attisdropped
                 """,
-                {"nodes": self._nodes, "edges": self._edges},
+                names,
                 prepare=False,
             )
             rows = await cur.fetchall()
+            # The similarity index, found by what it is rather than by name:
+            # a migration may name it differently, and Postgres truncates
+            # names past 63 bytes. It must be a valid, non-partial hnsw index
+            # on embedding alone with vector_cosine_ops, because that is the
+            # only index the planner will use for search_similar's <=> order.
+            await cur.execute(
+                """
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM pg_index i
+                    JOIN pg_class ic ON ic.oid = i.indexrelid
+                    JOIN pg_am am ON am.oid = ic.relam
+                    JOIN pg_opclass oc ON oc.oid = i.indclass[0]
+                    JOIN pg_attribute a
+                      ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+                    WHERE i.indrelid = to_regclass(%(nodes)s)
+                      AND i.indnkeyatts = 1
+                      AND i.indisvalid
+                      AND i.indpred IS NULL
+                      AND am.amname = 'hnsw'
+                      AND oc.opcname = 'vector_cosine_ops'
+                      AND a.attname = 'embedding'
+                ) AS present
+                """,
+                {"nodes": self._nodes},
+                prepare=False,
+            )
+            index_row = await cur.fetchone()
+        has_similarity_index = bool(index_row and index_row["present"])
         columns: dict[str, dict[str, str]] = {self._nodes: {}, self._edges: {}}
         for row in rows:
-            columns[row["table_name"]][row["column_name"]] = row["column_type"]
+            columns[names[row["which"]]][row["column_name"]] = row["column_type"]
 
         problems = []
         for table, expected in ((self._nodes, _NODE_COLUMNS), (self._edges, _EDGE_COLUMNS)):
@@ -309,6 +356,13 @@ class PostgresBackend:
             problems.append(
                 f"{self._nodes}.embedding is {embedding_type}, but this backend "
                 f"was configured with embedding_dim={self._dim}"
+            )
+        if embedding_type and not has_similarity_index:
+            problems.append(
+                f"{self._nodes} has no hnsw index on embedding with "
+                f"vector_cosine_ops (schema_sql() creates it as "
+                f"idx_{self._prefix}nodes_embedding), so every similarity "
+                "search would scan the whole table"
             )
         if problems:
             raise RuntimeError(
@@ -661,7 +715,13 @@ class PostgresBackend:
         return [_row_to_node(r) for r in rows]
 
     async def close(self) -> None:
-        await self._pool.close()
+        """Does nothing: the pool belongs to the caller, who closes it.
+
+        The backend never creates the pool, and the pool may be shared with
+        the rest of the application, so closing it here would break every
+        other user of it. Kept so callers that ``await backend.close()``
+        keep working.
+        """
 
 
 # --- Helpers ---
