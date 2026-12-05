@@ -15,12 +15,14 @@ from __future__ import annotations
 
 import asyncio
 import os
+import uuid
 
 import pytest
 
-asyncpg = pytest.importorskip("asyncpg")
+pytest.importorskip("psycopg_pool")
 
 from synap.backends.postgres import PostgresBackend
+from tests.pg_pool import open_pool  # noqa: E402
 
 DSN = os.environ.get("SYNAP_TEST_POSTGRES_DSN")
 
@@ -70,13 +72,13 @@ def _prefix(request) -> str:
 @pytest.fixture
 async def db(request):
     prefix = _prefix(request)
-    pool = await asyncpg.create_pool(DSN, min_size=1, max_size=5)
+    pool = await open_pool(DSN)
     backend = PostgresBackend(pool, embedding_dim=3, table_prefix=prefix)
     await backend.init()
     try:
         yield backend
     finally:
-        async with pool.acquire() as conn:
+        async with pool.connection() as conn:
             await conn.execute(f"DROP TABLE IF EXISTS {prefix}edges CASCADE")
             await conn.execute(f"DROP TABLE IF EXISTS {prefix}nodes CASCADE")
         await pool.close()
@@ -421,12 +423,14 @@ async def test_init_creates_an_hnsw_index_on_the_embedding(db: PostgresBackend):
     # Looked up by definition rather than by name: Postgres truncates
     # identifiers at 63 bytes, and this suite's per-test table prefix is long
     # enough to clip the tail off the intended name.
-    async with db._pool.acquire() as conn:
-        definition = await conn.fetchval(
+    async with db._pool.connection() as conn:
+        cur = await conn.execute(
             "SELECT indexdef FROM pg_indexes "
-            "WHERE tablename = $1 AND indexdef LIKE '%(embedding%'",
-            f"{db._prefix}nodes",
+            "WHERE tablename = %s AND indexdef LIKE '%%(embedding%%'",
+            (f"{db._prefix}nodes",),
         )
+        found = await cur.fetchone()
+    definition = found[0] if found else None
     assert definition is not None, "no index was created on the embedding column"
     assert "USING hnsw" in definition, definition
     # vector_cosine_ops, because search_similar orders by <=>. An l2 index looks
@@ -444,14 +448,15 @@ async def test_the_planner_uses_that_index_for_the_search_query(db: PostgresBack
     in the plan, a mismatched one leaves a Seq Scan behind.
     """
     await db.save_node(_make_node("n1", embedding=[1.0, 0.0, 0.0]))
-    async with db._pool.acquire() as conn:
+    async with db._pool.connection() as conn:
         async with conn.transaction():
             await conn.execute("SET LOCAL enable_seqscan = off")
-            rows = await conn.fetch(
+            cur = await conn.execute(
                 f"EXPLAIN SELECT id FROM {db._prefix}nodes "
                 f"ORDER BY embedding <=> '[1,0,0]'::vector LIMIT 5"
             )
-    plan = "\n".join(r["QUERY PLAN"] for r in rows)
+            rows = await cur.fetchall()
+    plan = "\n".join(r[0] for r in rows)
     # Not asserted by index name — see the note in the test above.
     assert "Index Scan" in plan, plan
     assert "embedding <=>" in plan, plan
@@ -472,3 +477,58 @@ async def test_a_dimension_over_the_hnsw_limit_is_refused_at_construction(db: Po
 
     # The limit itself is allowed — the check is an upper bound, not an exclusion.
     PostgresBackend(db._pool, embedding_dim=HNSW_MAX_DIM, table_prefix="x_")
+
+
+# --- The caller's pool, configured the caller's way ---
+
+
+async def test_a_pool_with_a_raw_cursor_factory_still_works():
+    """The backend's queries must not run on the pool's cursor_factory.
+
+    An application moving off asyncpg may configure its pool with
+    AsyncRawCursor to keep its `$1` queries. conn.cursor() builds that class
+    whatever row_factory is passed, and a raw cursor sends this backend's
+    `%s` and `%(name)s` placeholders to the server unchanged. Covers both
+    init paths, since create_schema=False runs its own catalog queries.
+    """
+    from psycopg import AsyncRawCursor
+
+    prefix = f"raw_{uuid.uuid4().hex[:10]}_"
+    pool = await open_pool(DSN, cursor_factory=AsyncRawCursor)
+    try:
+        async with pool.connection() as conn:
+            # The pool really is configured the way the test claims.
+            assert conn.cursor_factory is AsyncRawCursor
+        backend = PostgresBackend(pool, embedding_dim=3, table_prefix=prefix)
+        await backend.init()
+        checked = PostgresBackend(
+            pool, embedding_dim=3, table_prefix=prefix, create_schema=False
+        )
+        await checked.init()
+
+        await backend.save_node(_make_node("n1", embedding=[1.0, 0.0, 0.0]))
+        await backend.save_node(_make_node("n2", embedding=[0.0, 1.0, 0.0]))
+        await backend.save_edge(_make_edge())
+        loaded = await backend.load_node("n1")
+        results = await backend.similarity_search([1.0, 0.0, 0.0], limit=1)
+        reached = await backend.traverse("n1")
+    finally:
+        async with pool.connection() as conn:
+            await conn.execute(f"DROP TABLE IF EXISTS {prefix}edges CASCADE")
+            await conn.execute(f"DROP TABLE IF EXISTS {prefix}nodes CASCADE")
+        await pool.close()
+
+    assert loaded is not None
+    assert loaded["metadata"] == {"tag": "test"}
+    assert [r["id"] for r in results] == ["n1"]
+    assert [r["id"] for r in reached] == ["n2"]
+
+
+async def test_close_leaves_the_callers_pool_open(db: PostgresBackend):
+    """The caller owns the pool and may share it, so the backend never closes it."""
+    await db.close()
+    async with db._pool.connection() as conn:
+        cur = await conn.execute("SELECT 1")
+        assert await cur.fetchone() == (1,)
+    await db.save_node(_make_node())
+    assert await db.load_node("n1") is not None
