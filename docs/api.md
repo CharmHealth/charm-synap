@@ -130,6 +130,51 @@ memory.episodic     # EpisodicMemory
 memory.graph        # GraphStore (MemoryGraph or PersistentGraph)
 ```
 
+### Tenancy
+
+For a store shared by several tenants (organizations, accounts) that must never
+read each other's memory. A tenant is an opaque string; synap only compares it.
+
+```python
+root = CognitiveMemory(domain=..., graph=graph, ...)   # untenanted namespace
+acme = root.scoped("acme")                             # cached per tenant
+
+await acme.record_outcome(...)   # stamped tenant="acme"
+await acme.prepare_call(...)     # sees only acme's procedures, episodes, facts
+
+await root.tenants()               # ["acme", ...]
+await root.consolidate_tenants()   # {"acme": [...], ...}, one pass per tenant
+```
+
+`consolidate_tenants()` runs every tenant's pass even if one raises: that
+tenant's entry in the returned dict is a single failed `ConsolidationResult`
+(`success=False`, `error` set) and the failure is logged, but every other
+tenant's real results are still returned.
+
+- Every read is filtered to the tenant inside the backend query, before the
+  `LIMIT` and similarity ranking, so a scoped search ranks only that tenant's
+  nodes.
+- The root instance is a namespace of its own (nodes with `tenant=None`). It
+  sees no tenant's nodes, and no scoped instance sees its nodes.
+- `tenants()` on a scoped instance reports only its own tenant (or an empty
+  list) rather than every tenant in the shared store; call it on the root
+  instance (as above) for the full listing.
+- A write that would overwrite a node owned by another tenant raises
+  `TenantMismatchError`. An edge between two tenants' nodes raises `KeyError`
+  (the far node reads as absent).
+- `scoped()` builds a `SemanticMemory` domain on the scoped graph, using the
+  root domain's own embedder and LLM provider (not the facade's constructor
+  arguments, which can differ) — a scoped instance is configured exactly like
+  the root one, so it runs contradiction checks only if the root does. For
+  any other domain, pass `domain_factory=lambda graph: MyDomain(...)` to the
+  constructor; `scoped()` raises `ValueError` without one rather than reuse
+  the root domain.
+- Postgres: a scoped similarity search ranks exactly over that tenant's rows,
+  via a `MATERIALIZED` CTE filtered on `tenant` (served by
+  `idx_nodes_tenant_type`) rather than the HNSW index's approximate iterative
+  scan. This holds on every pgvector version; it costs an index-free rank
+  over the tenant's own embedded rows rather than the HNSW shortcut.
+
 ---
 
 ## SemanticDomain Protocol

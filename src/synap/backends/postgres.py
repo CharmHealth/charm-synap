@@ -12,6 +12,37 @@ from psycopg import AsyncCursor, errors
 from psycopg.rows import DictRow, dict_row
 from psycopg_pool import AsyncConnectionPool
 
+from synap.tenancy import ALL_TENANTS, TenantFilter, TenantMismatchError
+
+
+# Columns every node read returns, in _row_to_node's shape. `alias` prefixes
+# each column for queries that join (traverse).
+def _node_columns(alias: str = "") -> str:
+    p = f"{alias}." if alias else ""
+    return (
+        f"{p}id, {p}node_type, {p}content, {p}embedding::text AS embedding, "
+        f"{p}utility_score, {p}access_count, "
+        f"{p}created_at::text AS created_at, {p}last_accessed::text AS last_accessed, "
+        f"{p}metadata, {p}valid_from::text AS valid_from, "
+        f"{p}valid_until::text AS valid_until, {p}tenant"
+    )
+
+
+def _tenant_condition(
+    column: str, tenant: TenantFilter, params: dict[str, Any], param_name: str = "tenant"
+) -> str | None:
+    """SQL predicate for a tenant filter, setting ``param_name`` in ``params``.
+
+    None for ALL_TENANTS (no predicate). Untenanted is ``IS NULL`` rather than
+    ``= NULL``, which would match nothing.
+    """
+    if tenant is ALL_TENANTS:
+        return None
+    if tenant is None:
+        return f"{column} IS NULL"
+    params[param_name] = tenant
+    return f"{column} = %({param_name})s"
+
 
 def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
@@ -107,6 +138,13 @@ CREATE INDEX IF NOT EXISTS idx_{prefix}nodes_embedding
 ALTER TABLE {prefix}nodes ADD COLUMN IF NOT EXISTS valid_from TIMESTAMPTZ;
 ALTER TABLE {prefix}nodes ADD COLUMN IF NOT EXISTS valid_until TIMESTAMPTZ;
 
+-- Owning tenant (NULL = untenanted namespace); see synap.tenancy. Every scoped
+-- read filters on it, so it leads the composite index with node_type, the
+-- other column nearly every read constrains.
+ALTER TABLE {prefix}nodes ADD COLUMN IF NOT EXISTS tenant TEXT;
+CREATE INDEX IF NOT EXISTS idx_{prefix}nodes_tenant_type
+    ON {prefix}nodes(tenant, node_type);
+
 CREATE TABLE IF NOT EXISTS {prefix}edges (
     id TEXT PRIMARY KEY,
     source_id TEXT NOT NULL REFERENCES {prefix}nodes(id) ON DELETE CASCADE,
@@ -129,6 +167,7 @@ CREATE INDEX IF NOT EXISTS idx_{prefix}edges_type ON {prefix}edges(relation_type
 _NODE_COLUMNS = frozenset({
     "id", "node_type", "content", "embedding", "utility_score", "access_count",
     "created_at", "last_accessed", "metadata", "valid_from", "valid_until",
+    "tenant",
 })
 _EDGE_COLUMNS = frozenset({
     "id", "source_id", "target_id", "relation_type", "weight", "created_at",
@@ -184,6 +223,11 @@ class PostgresBackend:
     can't run DDL: the tables come from the deployment's own migrations (see
     :func:`schema_sql`), and ``init()`` only checks that they are there, with
     the columns and the embedding dimension this backend expects.
+
+    A graph is bound to one tenant namespace (see ``synap.tenancy``); every
+    read method below takes a keyword-only ``tenant`` that ``PersistentGraph``
+    always passes. ``ALL_TENANTS`` (the default) means no filter at all, which
+    only the unscoped root graph uses.
     """
 
     def __init__(
@@ -375,7 +419,13 @@ class PostgresBackend:
     # --- Node operations ---
 
     async def _write_node(self, cur: AsyncCursor[DictRow], node: dict[str, Any]) -> None:
-        """Upsert one node with the given cursor (for save_node and batches)."""
+        """Upsert one node with the given cursor (for save_node and batches).
+
+        Raises ``TenantMismatchError`` if the id already exists under a
+        different tenant: the WHERE clause below refuses the update for that
+        row, which makes the upsert affect 0 rows instead of silently moving
+        or overwriting another tenant's node.
+        """
         embedding = node.get("embedding")
         embedding_str = _format_vector(embedding) if embedding else None
         await cur.execute(
@@ -383,9 +433,9 @@ class PostgresBackend:
             INSERT INTO {self._nodes}
                 (id, node_type, content, embedding, utility_score,
                  access_count, created_at, last_accessed, metadata,
-                 valid_from, valid_until)
+                 valid_from, valid_until, tenant)
             VALUES (%s, %s, %s, %s::vector, %s, %s, %s::timestamptz, %s::timestamptz, %s::jsonb,
-                    %s::timestamptz, %s::timestamptz)
+                    %s::timestamptz, %s::timestamptz, %s)
             ON CONFLICT (id) DO UPDATE SET
                 node_type = EXCLUDED.node_type,
                 content = EXCLUDED.content,
@@ -396,6 +446,7 @@ class PostgresBackend:
                 metadata = EXCLUDED.metadata,
                 valid_from = EXCLUDED.valid_from,
                 valid_until = EXCLUDED.valid_until
+            WHERE {self._nodes}.tenant IS NOT DISTINCT FROM EXCLUDED.tenant
             """,
             (
                 node["id"],
@@ -409,9 +460,18 @@ class PostgresBackend:
                 json.dumps(node.get("metadata", {})),
                 _coerce_timestamp_optional(node.get("valid_from")),
                 _coerce_timestamp_optional(node.get("valid_until")),
+                node.get("tenant"),
             ),
             prepare=False,
         )
+        # 0 rows affected: the id exists under another tenant and the WHERE
+        # above refused the update. Silently dropping the write would lose
+        # data; applying it would move or overwrite another tenant's node.
+        if cur.rowcount == 0:
+            raise TenantMismatchError(
+                f"node {node['id']!r} belongs to a different tenant; "
+                "refusing to overwrite it"
+            )
 
     async def save_node(self, node: dict[str, Any]) -> None:
         async with self._transaction() as cur:
@@ -420,15 +480,7 @@ class PostgresBackend:
     async def load_node(self, node_id: str) -> dict[str, Any] | None:
         async with self._cursor() as cur:
             await cur.execute(
-                f"""
-                SELECT id, node_type, content, embedding::text AS embedding,
-                       utility_score, access_count,
-                       created_at::text AS created_at,
-                       last_accessed::text AS last_accessed, metadata,
-                       valid_from::text AS valid_from,
-                       valid_until::text AS valid_until
-                FROM {self._nodes} WHERE id = %s
-                """,
+                f"SELECT {_node_columns()} FROM {self._nodes} WHERE id = %s",
                 (node_id,),
                 prepare=False,
             )
@@ -516,6 +568,8 @@ class PostgresBackend:
         node_type: str | None = None,
         filters: dict[str, Any] | None = None,
         limit: int = 100,
+        *,
+        tenant: TenantFilter = ALL_TENANTS,
     ) -> list[dict[str, Any]]:
         conditions = ["1=1"]
         params: dict[str, Any] = {"limit": limit}
@@ -528,17 +582,16 @@ class PostgresBackend:
             conditions.append("metadata @> %(filters)s::jsonb")
             params["filters"] = json.dumps(filters)
 
+        tenant_cond = _tenant_condition("tenant", tenant, params)
+        if tenant_cond:
+            conditions.append(tenant_cond)
+
         where = " AND ".join(conditions)
 
         async with self._cursor() as cur:
             await cur.execute(
                 f"""
-                SELECT id, node_type, content, embedding::text AS embedding,
-                       utility_score, access_count,
-                       created_at::text AS created_at,
-                       last_accessed::text AS last_accessed, metadata,
-                       valid_from::text AS valid_from,
-                       valid_until::text AS valid_until
+                SELECT {_node_columns()}
                 FROM {self._nodes}
                 WHERE {where}
                 ORDER BY utility_score DESC
@@ -550,36 +603,62 @@ class PostgresBackend:
             rows = await cur.fetchall()
         return [_row_to_node(r) for r in rows]
 
+    async def list_tenants(self) -> list[str]:
+        """Every tenant that owns at least one node (untenanted excluded)."""
+        async with self._cursor() as cur:
+            await cur.execute(
+                f"SELECT DISTINCT tenant FROM {self._nodes} "
+                "WHERE tenant IS NOT NULL ORDER BY tenant",
+                prepare=False,
+            )
+            rows = await cur.fetchall()
+        return [r["tenant"] for r in rows]
+
     # --- Counts ---
 
-    async def node_count(self, node_type: str | None = None) -> int:
+    async def node_count(
+        self, node_type: str | None = None, *, tenant: TenantFilter = ALL_TENANTS
+    ) -> int:
+        conditions = ["1=1"]
+        params: dict[str, Any] = {}
+        if node_type:
+            conditions.append("node_type = %(node_type)s")
+            params["node_type"] = node_type
+        tenant_cond = _tenant_condition("tenant", tenant, params)
+        if tenant_cond:
+            conditions.append(tenant_cond)
+        where = " AND ".join(conditions)
         async with self._cursor() as cur:
-            if node_type:
-                await cur.execute(
-                    f"SELECT count(*) AS n FROM {self._nodes} WHERE node_type = %s",
-                    (node_type,),
-                    prepare=False,
-                )
-            else:
-                await cur.execute(
-                    f"SELECT count(*) AS n FROM {self._nodes}", prepare=False
-                )
+            await cur.execute(
+                f"SELECT count(*) AS n FROM {self._nodes} WHERE {where}",
+                params,
+                prepare=False,
+            )
             row = await cur.fetchone()
         assert row is not None  # count(*) always returns one row
         return int(row["n"])
 
-    async def edge_count(self, relation_type: str | None = None) -> int:
+    async def edge_count(
+        self, relation_type: str | None = None, *, tenant: TenantFilter = ALL_TENANTS
+    ) -> int:
+        # An edge belongs to its source node's tenant. Edges never join two
+        # tenants (the graph layer refuses that write), so either end would do.
+        conditions = ["1=1"]
+        params: dict[str, Any] = {}
+        if relation_type:
+            conditions.append("e.relation_type = %(relation_type)s")
+            params["relation_type"] = relation_type
+        tenant_cond = _tenant_condition("n.tenant", tenant, params)
+        if tenant_cond:
+            conditions.append(tenant_cond)
+        where = " AND ".join(conditions)
+        join = f"JOIN {self._nodes} n ON n.id = e.source_id" if tenant_cond else ""
         async with self._cursor() as cur:
-            if relation_type:
-                await cur.execute(
-                    f"SELECT count(*) AS n FROM {self._edges} WHERE relation_type = %s",
-                    (relation_type,),
-                    prepare=False,
-                )
-            else:
-                await cur.execute(
-                    f"SELECT count(*) AS n FROM {self._edges}", prepare=False
-                )
+            await cur.execute(
+                f"SELECT count(*) AS n FROM {self._edges} e {join} WHERE {where}",
+                params,
+                prepare=False,
+            )
             row = await cur.fetchone()
         assert row is not None  # count(*) always returns one row
         return int(row["n"])
@@ -620,30 +699,51 @@ class PostgresBackend:
         embedding: list[float],
         node_type: str | None = None,
         limit: int = 10,
+        *,
+        tenant: TenantFilter = ALL_TENANTS,
     ) -> list[dict[str, Any]]:
         params: dict[str, Any] = {"vec": _format_vector(embedding), "limit": limit}
-        type_filter = ""
+        conditions = ["embedding IS NOT NULL"]
         if node_type:
-            type_filter = "node_type = %(node_type)s AND"
+            conditions.append("node_type = %(node_type)s")
             params["node_type"] = node_type
-        async with self._cursor() as cur:
-            await cur.execute(
-                f"""
-                SELECT id, node_type, content, embedding::text AS embedding,
-                       utility_score, access_count,
-                       created_at::text AS created_at,
-                       last_accessed::text AS last_accessed, metadata,
-                       valid_from::text AS valid_from,
-                       valid_until::text AS valid_until,
+        tenant_cond = _tenant_condition("tenant", tenant, params)
+        if tenant_cond:
+            conditions.append(tenant_cond)
+
+        if tenant_cond:
+            # The hnsw index returns its ef_search nearest candidates (default
+            # 40) and the WHERE filters those afterwards. For a tenant that
+            # owns a small share of the table, most or all candidates belong
+            # to someone else and the search comes back short or empty, even
+            # though matching rows exist — true regardless of pgvector's
+            # iterative-scan support, which still caps at hnsw.max_scan_tuples
+            # (default 20000). Filtering to the tenant's rows first (served
+            # by idx_{prefix}nodes_tenant_type) and ranking only those is
+            # exact, not an approximation of the whole table's ANN index.
+            # Isolation holds either way; this is about recall.
+            sql = f"""
+                WITH candidates AS MATERIALIZED (
+                    SELECT * FROM {self._nodes}
+                    WHERE {" AND ".join(conditions)}
+                )
+                SELECT {_node_columns()},
                        1 - (embedding <=> %(vec)s::vector) AS similarity
-                FROM {self._nodes}
-                WHERE {type_filter} embedding IS NOT NULL
+                FROM candidates
                 ORDER BY embedding <=> %(vec)s::vector
                 LIMIT %(limit)s
-                """,
-                params,
-                prepare=False,
-            )
+            """
+        else:
+            sql = f"""
+                SELECT {_node_columns()},
+                       1 - (embedding <=> %(vec)s::vector) AS similarity
+                FROM {self._nodes}
+                WHERE {" AND ".join(conditions)}
+                ORDER BY embedding <=> %(vec)s::vector
+                LIMIT %(limit)s
+            """
+        async with self._cursor() as cur:
+            await cur.execute(sql, params, prepare=False)
             rows = await cur.fetchall()
         return [_row_to_node(r) for r in rows]
 
@@ -655,6 +755,8 @@ class PostgresBackend:
         edge_types: list[str] | None = None,
         max_depth: int = 2,
         max_nodes: int = 50,
+        *,
+        tenant: TenantFilter = ALL_TENANTS,
     ) -> list[dict[str, Any]]:
         type_filter = ""
         params: dict[str, Any] = {
@@ -664,6 +766,12 @@ class PostgresBackend:
         if edge_types:
             type_filter = "AND e.relation_type = ANY(%(edge_types)s::text[])"
             params["edge_types"] = list(edge_types)
+
+        # Filtering the reached nodes is enough for isolation: edges never
+        # join two tenants (the graph layer refuses that write), so a walk
+        # from a node in one tenant cannot pass through another's.
+        tenant_cond = _tenant_condition("n.tenant", tenant, params)
+        node_filter = f"WHERE {tenant_cond}" if tenant_cond else ""
 
         async with self._cursor() as cur:
             await cur.execute(
@@ -697,15 +805,10 @@ class PostgresBackend:
                                  ELSE e.source_id END <> %(start)s
                         {type_filter}
                 )
-                SELECT DISTINCT ON (n.id)
-                    n.id, n.node_type, n.content, n.embedding::text AS embedding,
-                    n.utility_score, n.access_count,
-                    n.created_at::text AS created_at,
-                    n.last_accessed::text AS last_accessed, n.metadata,
-                    n.valid_from::text AS valid_from,
-                    n.valid_until::text AS valid_until
+                SELECT DISTINCT ON (n.id) {_node_columns("n")}
                 FROM traversal t
                 JOIN {self._nodes} n ON n.id = t.node_id
+                {node_filter}
                 LIMIT %(max_nodes)s
                 """,
                 params,
@@ -756,6 +859,7 @@ def _row_to_node(row: dict[str, Any]) -> dict[str, Any]:
         "metadata": meta if isinstance(meta, dict) else {},
         "valid_from": row.get("valid_from"),
         "valid_until": row.get("valid_until"),
+        "tenant": row.get("tenant"),
     }
 
 

@@ -462,6 +462,67 @@ async def test_the_planner_uses_that_index_for_the_search_query(db: PostgresBack
     assert "embedding <=>" in plan, plan
     assert "Seq Scan" not in plan, plan
 
+async def test_scoped_similarity_search_finds_a_small_tenants_far_result(
+    request,
+):
+    """Proves the recall fix, not just that isolation holds.
+
+    A plain HNSW scan returns at most ``hnsw.ef_search`` candidates and
+    filters afterwards; it does not keep searching if none of them pass the
+    filter. With ``ef_search`` turned down and a big tenant's nodes filling
+    that whole candidate budget, a small tenant's one far node never gets
+    considered — confirmed directly against raw SQL before writing this test
+    (``EXPLAIN ANALYZE`` on the equivalent query returns 0 rows at
+    ``ef_search=1``). A scoped ``similarity_search`` avoids the HNSW index
+    entirely: it filters to the tenant's rows first (a tenant-filtered
+    ``MATERIALIZED`` CTE) and ranks exactly within those, so this holds
+    regardless of ``ef_search`` or pgvector's iterative-scan support.
+
+    Two things a smaller/cheaper test would miss:
+    - ``enable_seqscan = off`` alone is not enough: without it, a sufficiently
+      bad plan could in principle still fall back to a sequential scan and
+      mask a regression back to the HNSW-index path. Forcing it off, with
+      ``ef_search`` turned down, is what makes this test fail if the recall
+      fix regresses.
+    - A pool resets session GUCs between checkouts of different physical
+      connections, which would silently revert ``ef_search``/
+      ``enable_seqscan`` before the search ever runs; ``max_size=1`` forces
+      every checkout, including the backend's own internal ones, onto the
+      one connection the settings below were set on.
+    """
+    from psycopg_pool import AsyncConnectionPool
+
+    prefix = _prefix(request)
+    pool = AsyncConnectionPool(DSN, min_size=1, max_size=1, open=False)
+    await pool.open(wait=True, timeout=30)
+    backend = PostgresBackend(pool, embedding_dim=3, table_prefix=prefix)
+    await backend.init()
+    try:
+        async with pool.connection() as conn:
+            await conn.execute("SET enable_seqscan = off")
+            await conn.execute("SET hnsw.ef_search = 1")
+
+        query = [1.0, 0.0, 0.0]
+        # Big tenant: fills the (tiny) ef_search candidate budget on its own.
+        for i in range(10):
+            node = _make_node(f"big{i}", embedding=[1.0, 0.0005 * i, 0.0])
+            node["tenant"] = "big"
+            await backend.save_node(node)
+        # Small tenant: one node far from the query -- never an ANN candidate
+        # at this ef_search, but the only node under this tenant.
+        small = _make_node("small0", embedding=[0.0, 0.0, 1.0])
+        small["tenant"] = "small"
+        await backend.save_node(small)
+
+        results = await backend.similarity_search(query, limit=1, tenant="small")
+        assert [r["id"] for r in results] == ["small0"]
+    finally:
+        async with pool.connection() as conn:
+            await conn.execute(f"DROP TABLE IF EXISTS {prefix}edges CASCADE")
+            await conn.execute(f"DROP TABLE IF EXISTS {prefix}nodes CASCADE")
+        await pool.close()
+
+
 async def test_a_dimension_over_the_hnsw_limit_is_refused_at_construction(db: PostgresBackend):
     """The ceiling is new, so it needs to fail where a reader can see why.
 
