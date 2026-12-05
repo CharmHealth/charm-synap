@@ -23,13 +23,11 @@ from synap.semantic import SemanticMemory
 from synap.tenancy import TenantMismatchError
 from synap.types import EpisodeOutcome, MemoryEdge, MemoryNode, MemoryType, Procedure
 from tests.conftest import FakeEmbedder, FakeLLM
+from tests.pg_pool import AVAILABLE as PSYCOPG_AVAILABLE
+from tests.pg_pool import open_pool
 
-try:
-    import asyncpg
-
+if PSYCOPG_AVAILABLE:
     from synap.backends.postgres import PostgresBackend
-except ImportError:  # pragma: no cover
-    asyncpg = None
 
 DSN = os.environ.get("SYNAP_TEST_POSTGRES_DSN")
 DIM = 8  # FakeEmbedder's dimension
@@ -54,16 +52,16 @@ async def root(request, tmp_path):
         finally:
             g.close()
     else:
-        if asyncpg is None or not DSN:
-            pytest.skip("set SYNAP_TEST_POSTGRES_DSN (with asyncpg) for Postgres")
+        if not PSYCOPG_AVAILABLE or not DSN:
+            pytest.skip("set SYNAP_TEST_POSTGRES_DSN (with psycopg_pool) for Postgres")
         prefix = f"t_{uuid.uuid4().hex[:12]}_"
-        pool = await asyncpg.create_pool(DSN, min_size=1, max_size=5)
+        pool = await open_pool(DSN)
         backend = PostgresBackend(pool, embedding_dim=DIM, table_prefix=prefix)
         await backend.init()
         try:
             yield PersistentGraph(backend)
         finally:
-            async with pool.acquire() as conn:
+            async with pool.connection() as conn:
                 await conn.execute(f"DROP TABLE IF EXISTS {prefix}edges CASCADE")
                 await conn.execute(f"DROP TABLE IF EXISTS {prefix}nodes CASCADE")
             await pool.close()

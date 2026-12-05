@@ -5,19 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.0] - 2026-11-28
 
 ### Added
 
 - **Tenant isolation.** `CognitiveMemory.scoped(tenant)` returns a memory restricted to one tenant: every subsystem read and write, the domain, and consolidation stay inside it. The tenant filter runs inside each backend query (Postgres, Kuzu, SQLite, in-memory), so limits and similarity ranking are computed over that tenant's nodes only. Also `CognitiveMemory.tenants()`, `CognitiveMemory.consolidate_tenants()` (one consolidation pass per tenant), `GraphStore.scoped()` / `tenant` / `tenants()`, `MemoryNode.tenant`, and the `synap.tenancy` module (`ALL_TENANTS`, `TenantMismatchError`). See "Tenancy" in `docs/api.md`.
 - `CognitiveMemory(domain_factory=...)` builds the domain for each scoped instance; required to scope a domain that is not a plain `SemanticMemory`.
 - Postgres: a scoped similarity search ranks exactly over that tenant's rows (a `MATERIALIZED` CTE filtered on `tenant`, served by `idx_nodes_tenant_type`) instead of relying on the HNSW index's approximate iterative scan, so a tenant owning a small share of the table isn't short-changed by `hnsw.max_scan_tuples`.
+- `PostgresBackend(..., create_schema=False)` for deployments whose application role can't run DDL. `init()` then creates nothing. It checks that both tables exist with every column (including `tenant`) and the configured embedding size, and that the nodes table has the hnsw cosine index similarity search needs. It raises naming what doesn't match.
+- `synap.backends.postgres.schema_sql(table_prefix, embedding_dim)` returns the DDL `init()` runs, for putting into a deployment's own migrations.
 
 ### Changed
 
+- **Breaking:** `PostgresBackend` uses psycopg 3 instead of asyncpg, and takes a `psycopg_pool.AsyncConnectionPool` where it took an `asyncpg.Pool`. The `postgres` extra installs `psycopg[binary]` and `psycopg-pool`. The reason is ProxySQL 3.0: it doesn't implement the protocol's Flush message, which asyncpg sends on every query, so every query failed behind it. psycopg sends Sync instead. The backend runs every statement unprepared and never uses `executemany()` or pipeline mode, which also send Flush.
+- **Breaking:** `PostgresBackend.close()` no longer closes the pool. The caller creates the pool and may share it with the rest of the application, so the caller closes it (`await pool.close()`) when the application shuts down. `close()` now does nothing.
 - **Breaking (custom backends):** `StorageBackend` / `AsyncStorageBackend` read methods (`query_nodes`, `similarity_search`, `traverse`, `node_count`, `edge_count`) take a keyword-only `tenant` argument, and backends must implement `list_tenants()`. `PersistentGraph` always passes `tenant`, so a backend without it raises `TypeError`. `load_node()` must return `"tenant"` in its dict (`None` for untenanted) — `PersistentGraph` reads it before every write to refuse an overwrite across tenants, so a backend that omits it loses that guard. The bundled backends add a `tenant` column on open (idempotent forward migration); existing rows become untenanted. A backend's optional `decay_all_scores` hook may now take a keyword-only `tenant`; `PersistentGraph` only passes it when the hook declares the parameter, so a hook on the pre-tenancy signature keeps working from the unscoped root (a scoped graph without the parameter falls back to the row-by-row path instead of decaying every tenant's scores).
 - **Breaking:** a graph now reads and writes one namespace. An unscoped graph (and the `CognitiveMemory` built on it) sees only untenanted nodes, which is every node in a store written before this release, so single-tenant users see no difference.
-- A write whose node id already exists under another tenant raises `TenantMismatchError` instead of overwriting it, on every backend — `PersistentGraph` checks the stored node's own tenant itself rather than trusting the backend to refuse it.
+- A write whose node id already exists under another tenant raises `TenantMismatchError` instead of overwriting it, on every backend — `PersistentGraph` checks the stored node's own tenant itself rather than trusting the backend to refuse it. On Postgres, a cross-tenant `save_node` is detected from the upsert's affected-row count (`cursor.rowcount == 0`, since the conflicting row's `WHERE` clause refuses the update).
 - `tenants()` on a scoped `CognitiveMemory`/`GraphStore` returns only its own tenant (or an empty list), not every tenant in the shared store.
 - Consolidated fact ids include the tenant, so the same pattern in two tenants produces two facts. Untenanted ids are unchanged.
 - `CognitiveMemory.consolidate_tenants()`: one tenant's consolidation raising no longer aborts the rest. The failure is logged (tenant id included) and recorded as a failed `ConsolidationResult` under that tenant's key, so the other tenants' results aren't lost and the caller can see what failed.
