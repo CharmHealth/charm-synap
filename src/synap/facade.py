@@ -521,12 +521,18 @@ class CognitiveMemory:
         built from two tenants' experiences. The untenanted namespace is not
         included; call ``consolidate()`` on this instance for that.
 
+        Called on an already-scoped instance, this runs just that one
+        tenant's pass (``scoped()`` refuses to re-scope an instance that is
+        already scoped, so the general loop below can't be used here).
+
         One tenant's consolidation raising does not stop the others: the
         failure is logged (with the tenant id) and recorded as a single
         failed ``ConsolidationResult`` for that tenant, so a caller who
         inspects the returned dict sees it instead of losing every other
         tenant's results to an exception that aborted the whole call.
         """
+        if self.tenant is not None:
+            return {self.tenant: await self.consolidate()}
         results: dict[str, list[ConsolidationResult]] = {}
         for tenant in await self.tenants():
             try:

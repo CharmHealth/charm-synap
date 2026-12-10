@@ -346,8 +346,15 @@ class SQLiteBackend:
             raise
 
     @_synchronized
-    def delete_edge(self, edge_id: str) -> None:
-        self._conn.execute("DELETE FROM edges WHERE id = ?", (edge_id,))
+    def delete_edge(self, edge_id: str, *, tenant: TenantFilter = ALL_TENANTS) -> None:
+        # An edge belongs to its source node's tenant; edges never join two
+        # tenants (the graph layer refuses that write).
+        params: list[Any] = [edge_id]
+        query = "DELETE FROM edges WHERE id = ?"
+        tenant_cond = _tenant_condition(tenant, params)
+        if tenant_cond:
+            query += f" AND source_id IN (SELECT id FROM nodes WHERE {tenant_cond})"
+        self._conn.execute(query, params)
         self._conn.commit()
 
     @_synchronized

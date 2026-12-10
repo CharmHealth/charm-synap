@@ -302,10 +302,7 @@ class PersistentGraph:
         return edge.id
 
     async def remove_edge(self, edge_id: str) -> None:
-        # Backends have no load-edge-by-id, so this cannot check the edge's
-        # tenant. It returns nothing and needs an edge id, which only a read
-        # inside the owning tenant hands out.
-        await self._call(self._backend.delete_edge, edge_id)
+        await self._call(self._backend.delete_edge, edge_id, tenant=self._tenant)
 
     async def edge_count(self, relation_type: str | None = None) -> int:
         return await self._call(

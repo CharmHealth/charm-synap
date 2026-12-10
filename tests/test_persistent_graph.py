@@ -242,7 +242,7 @@ class _LegacyDecayBackend:
     def delete_node(self, node_id: str) -> None:
         self.nodes.pop(node_id, None)
 
-    def delete_edge(self, edge_id: str) -> None:
+    def delete_edge(self, edge_id: str, *, tenant=None) -> None:
         pass
 
     def node_count(self, node_type=None, *, tenant=None) -> int:

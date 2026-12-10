@@ -204,6 +204,14 @@ async def test_write_batch_does_not_stamp_nodes_on_a_failed_edge_validation(root
     assert await a.get_node("a3") is None
 
 
+async def test_scoped_graph_cannot_remove_another_tenants_edge(root):
+    a, b = await _populate(root)
+    edge = (await a.edges_between("a1", "a2"))[0]
+    await b.remove_edge(edge.id)
+    assert await a.edge_count() == 1
+    assert (await a.edges_between("a1", "a2"))[0].id == edge.id
+
+
 async def test_edge_cannot_join_two_tenants(root):
     a, _ = await _populate(root)
     with pytest.raises(KeyError):
@@ -326,6 +334,19 @@ async def test_consolidation_runs_per_tenant(root):
     a_fact = {n.id for n in await a.graph.query(node_type=MemoryType.SEMANTIC)}
     b_fact = {n.id for n in await b.graph.query(node_type=MemoryType.SEMANTIC)}
     assert not a_fact & b_fact
+
+
+async def test_consolidate_tenants_on_an_already_scoped_instance_runs_just_that_tenant(
+    root,
+):
+    memory = _memory(root)
+    a = memory.scoped("A")
+    await _record(a, 3)
+
+    results = await a.consolidate_tenants()
+
+    assert set(results) == {"A"}
+    assert results["A"] and all(r.success for r in results["A"])
 
 
 async def test_consolidate_tenants_continues_past_a_failing_tenant(root):

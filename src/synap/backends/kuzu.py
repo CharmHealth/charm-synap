@@ -488,13 +488,18 @@ class KuzuBackend:
                 pass
             raise
 
-    def delete_edge(self, edge_id: str) -> None:
+    def delete_edge(self, edge_id: str, *, tenant: TenantFilter = ALL_TENANTS) -> None:
+        # An edge belongs to its source node's tenant; edges never join two
+        # tenants (the graph layer refuses that write).
+        params: dict[str, Any] = {"id": edge_id}
+        tenant_cond = _tenant_condition("s", tenant, params)
         self._conn().execute(
-            """
-            MATCH ()-[e:MemoryEdge {id: $id}]->()
+            f"""
+            MATCH (s:MemoryNode)-[e:MemoryEdge {{id: $id}}]->()
+            {_where([tenant_cond] if tenant_cond else [])}
             DELETE e
             """,
-            parameters={"id": edge_id},
+            parameters=params,
         )
 
     # --- Counts ---

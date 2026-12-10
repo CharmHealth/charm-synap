@@ -593,3 +593,53 @@ async def test_close_leaves_the_callers_pool_open(db: PostgresBackend):
         assert await cur.fetchone() == (1,)
     await db.save_node(_make_node())
     assert await db.load_node("n1") is not None
+
+
+# --- Forward migration -------------------------------------------------------
+
+
+async def test_store_without_tenant_column_migrates(request):
+    """Mirrors ``test_sqlite_store_without_tenant_column_migrates`` and the
+    Kùzu equivalent in ``test_tenancy.py``: a store built before the tenant
+    column existed must pick it up on ``init()``, with its rows untenanted."""
+    prefix = _prefix(request)
+    pool = await open_pool(DSN)
+    try:
+        async with pool.connection() as conn:
+            await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+            await conn.execute(
+                f"CREATE TABLE {prefix}nodes (id TEXT PRIMARY KEY, "
+                "node_type TEXT NOT NULL, content TEXT NOT NULL, "
+                "embedding vector(3), utility_score DOUBLE PRECISION DEFAULT 1.0, "
+                "access_count INTEGER DEFAULT 0, created_at TIMESTAMPTZ NOT NULL, "
+                "last_accessed TIMESTAMPTZ NOT NULL, "
+                "metadata JSONB DEFAULT '{}'::jsonb)"
+            )
+            await conn.execute(
+                f"CREATE TABLE {prefix}edges (id TEXT PRIMARY KEY, "
+                f"source_id TEXT NOT NULL REFERENCES {prefix}nodes(id) ON DELETE CASCADE, "
+                f"target_id TEXT NOT NULL REFERENCES {prefix}nodes(id) ON DELETE CASCADE, "
+                "relation_type TEXT NOT NULL, weight DOUBLE PRECISION DEFAULT 1.0, "
+                "created_at TIMESTAMPTZ NOT NULL, "
+                "metadata JSONB DEFAULT '{}'::jsonb)"
+            )
+            await conn.execute(
+                f"INSERT INTO {prefix}nodes "
+                "(id, node_type, content, created_at, last_accessed) "
+                "VALUES ('old', 'semantic', 'c', now(), now())"
+            )
+
+        backend = PostgresBackend(pool, embedding_dim=3, table_prefix=prefix)
+        await backend.init()
+        # Pre-existing rows are untenanted: visible unscoped, hidden scoped.
+        assert [n["id"] for n in await backend.query_nodes(tenant=None)] == ["old"]
+        assert await backend.query_nodes(tenant="A") == []
+        old = await backend.load_node("old")
+        assert old is not None
+        await backend.save_node({**old, "id": "new", "tenant": "A"})
+        assert [n["id"] for n in await backend.query_nodes(tenant="A")] == ["new"]
+    finally:
+        async with pool.connection() as conn:
+            await conn.execute(f"DROP TABLE IF EXISTS {prefix}edges CASCADE")
+            await conn.execute(f"DROP TABLE IF EXISTS {prefix}nodes CASCADE")
+        await pool.close()

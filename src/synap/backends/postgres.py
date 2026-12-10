@@ -686,11 +686,27 @@ class PostgresBackend:
                 prepare=False,
             )
 
-    async def delete_edge(self, edge_id: str) -> None:
+    async def delete_edge(
+        self, edge_id: str, *, tenant: TenantFilter = ALL_TENANTS
+    ) -> None:
+        # An edge belongs to its source node's tenant; edges never join two
+        # tenants (the graph layer refuses that write).
+        params: dict[str, Any] = {"id": edge_id}
+        tenant_cond = _tenant_condition("n.tenant", tenant, params)
         async with self._transaction() as cur:
-            await cur.execute(
-                f"DELETE FROM {self._edges} WHERE id = %s", (edge_id,), prepare=False
-            )
+            if tenant_cond:
+                await cur.execute(
+                    f"DELETE FROM {self._edges} e USING {self._nodes} n "
+                    f"WHERE e.id = %(id)s AND n.id = e.source_id AND {tenant_cond}",
+                    params,
+                    prepare=False,
+                )
+            else:
+                await cur.execute(
+                    f"DELETE FROM {self._edges} WHERE id = %(id)s",
+                    params,
+                    prepare=False,
+                )
 
     # --- Vector similarity search ---
 

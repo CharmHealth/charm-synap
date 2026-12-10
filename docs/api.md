@@ -169,11 +169,19 @@ tenant's real results are still returned.
   any other domain, pass `domain_factory=lambda graph: MyDomain(...)` to the
   constructor; `scoped()` raises `ValueError` without one rather than reuse
   the root domain.
-- Postgres: a scoped similarity search ranks exactly over that tenant's rows,
-  via a `MATERIALIZED` CTE filtered on `tenant` (served by
-  `idx_nodes_tenant_type`) rather than the HNSW index's approximate iterative
-  scan. This holds on every pgvector version; it costs an index-free rank
-  over the tenant's own embedded rows rather than the HNSW shortcut.
+- Postgres: `PersistentGraph` always passes a tenant filter (`None` for the
+  unscoped graph), so every search through the graph — scoped or not — ranks
+  exactly over that namespace's rows, via a `MATERIALIZED` CTE filtered on
+  `tenant` (served by `idx_nodes_tenant_type`), rather than the HNSW index's
+  approximate iterative scan. This holds on every pgvector version and gives
+  exact results, but search cost now grows with how many rows the namespace
+  owns instead of using the HNSW shortcut — including for a single-tenant
+  deployment's untenanted namespace as it grows.
+- The bundled HTTP and MCP servers (`contrib/fastapi.py`, `contrib/sanic.py`,
+  `mcp_server.py`) never call `scoped()`, so they serve only the untenanted
+  namespace. That's safe on its own, but don't deploy them as-is for several
+  tenants expecting isolation — wire `scoped()` into your own request
+  handling first.
 
 ---
 
