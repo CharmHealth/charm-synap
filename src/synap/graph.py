@@ -165,9 +165,29 @@ class MemoryGraph:
             raise KeyError(f"Source node {edge.source_id} not in graph")
         if not self._visible_id(edge.target_id):
             raise KeyError(f"Target node {edge.target_id} not in graph")
+        existing = self._edges.get(edge.id)
+        if existing is not None:
+            if not self._visible_id(existing.source_id):
+                raise TenantMismatchError(
+                    f"edge {edge.id!r} belongs to a different tenant; "
+                    "refusing to overwrite it"
+                )
+            # Re-saving this id with a different endpoint: drop the stale
+            # entry at the old one first, or it would linger for a node
+            # this edge no longer connects to.
+            if existing.source_id != edge.source_id:
+                out = self._outgoing.get(existing.source_id)
+                if out and edge.id in out:
+                    out.remove(edge.id)
+            if existing.target_id != edge.target_id:
+                inc = self._incoming.get(existing.target_id)
+                if inc and edge.id in inc:
+                    inc.remove(edge.id)
         self._edges[edge.id] = edge
-        self._outgoing[edge.source_id].append(edge.id)
-        self._incoming[edge.target_id].append(edge.id)
+        if edge.id not in self._outgoing[edge.source_id]:
+            self._outgoing[edge.source_id].append(edge.id)
+        if edge.id not in self._incoming[edge.target_id]:
+            self._incoming[edge.target_id].append(edge.id)
         return edge.id
 
     async def get_edge(self, edge_id: str) -> MemoryEdge | None:

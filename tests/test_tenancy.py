@@ -212,6 +212,26 @@ async def test_scoped_graph_cannot_remove_another_tenants_edge(root):
     assert (await a.edges_between("a1", "a2"))[0].id == edge.id
 
 
+async def test_scoped_graph_cannot_overwrite_another_tenants_edge_on_write(root):
+    """An id collision on write must not let tenant B move or overwrite
+    tenant A's edge, the same bug class as the delete above but on save."""
+    a, b = await _populate(root)
+    edge = (await a.edges_between("a1", "a2"))[0]
+    colliding = MemoryEdge(
+        id=edge.id, source_id="b0", target_id="b1", relation_type="rel"
+    )
+    if isinstance(root, PersistentGraph) and isinstance(root.backend, KuzuBackend):
+        # Kuzu's relationship identity isn't keyed on the `id` property, so a
+        # colliding id creates a second, independent relationship rather
+        # than overwriting tenant A's one.
+        await b.add_edge(colliding)
+    else:
+        with pytest.raises(TenantMismatchError):
+            await b.add_edge(colliding)
+    assert await a.edge_count() == 1
+    assert (await a.edges_between("a1", "a2"))[0].id == edge.id
+
+
 async def test_edge_cannot_join_two_tenants(root):
     a, _ = await _populate(root)
     with pytest.raises(KeyError):

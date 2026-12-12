@@ -168,7 +168,29 @@ class SQLiteBackend:
         self._conn.commit()
 
     def _write_edge_row(self, edge: dict[str, Any]) -> None:
-        """Execute an edge upsert without committing (for batching)."""
+        """Execute an edge upsert without committing (for batching).
+
+        An edge has no tenant column of its own; its tenant is its source
+        node's. INSERT OR REPLACE keys on id alone, so an id that already
+        exists under an edge whose source node is a different tenant would
+        be overwritten or moved. Refuse it instead, the same way
+        ``_write_node_row`` does for nodes.
+        """
+        existing = self._conn.execute(
+            "SELECT n.tenant AS tenant FROM edges e "
+            "JOIN nodes n ON n.id = e.source_id WHERE e.id = ?",
+            (edge["id"],),
+        ).fetchone()
+        if existing is not None:
+            new_tenant = self._conn.execute(
+                "SELECT tenant FROM nodes WHERE id = ?", (edge["source_id"],)
+            ).fetchone()
+            new_tenant_val = new_tenant["tenant"] if new_tenant else None
+            if existing["tenant"] != new_tenant_val:
+                raise TenantMismatchError(
+                    f"edge {edge['id']!r} belongs to a different tenant; "
+                    "refusing to overwrite it"
+                )
         self._conn.execute(
             """INSERT OR REPLACE INTO edges
                (id, source_id, target_id, relation_type, weight,

@@ -109,6 +109,23 @@ async def test_save_and_load_edge(db: PostgresBackend):
     assert edges[0]["relation_type"] == "related_to"
 
 
+async def test_upsert_edge_moves_source_and_target(db: PostgresBackend):
+    """A same-tenant id reuse with a different endpoint must fully replace
+    the row (parity with SQLite's INSERT OR REPLACE), not just update the
+    relation's own fields while leaving the old endpoints in place."""
+    await db.save_node(_make_node("n1"))
+    await db.save_node(_make_node("n2"))
+    await db.save_node(_make_node("n3"))
+    await db.save_edge(_make_edge("e1", "n1", "n2"))
+
+    await db.save_edge(_make_edge("e1", "n3", "n2"))
+
+    assert await db.load_edges("n1") == []
+    edges = await db.load_edges("n3")
+    assert len(edges) == 1
+    assert edges[0]["source_id"] == "n3"
+
+
 async def test_load_edges_filtered_by_type(db: PostgresBackend):
     await db.save_node(_make_node("n1"))
     await db.save_node(_make_node("n2"))

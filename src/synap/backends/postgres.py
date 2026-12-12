@@ -492,16 +492,35 @@ class PostgresBackend:
     # --- Edge operations ---
 
     async def _write_edge(self, cur: AsyncCursor[DictRow], edge: dict[str, Any]) -> None:
-        """Upsert one edge with the given cursor (for save_edge and batches)."""
+        """Upsert one edge with the given cursor (for save_edge and batches).
+
+        Raises ``TenantMismatchError`` if the id already exists under an edge
+        whose source node belongs to a different tenant than this edge's own
+        source node: the WHERE clause below refuses the update for that row,
+        the same way ``_write_node`` refuses to move a node across tenants.
+        An edge has no tenant column of its own, so both sides of the
+        comparison look it up from the source node.
+
+        The ``SET`` list updates ``source_id``/``target_id`` too (not just
+        the relation's own fields), so a same-tenant id reuse with a
+        different endpoint fully replaces the row here the same way
+        SQLite's ``INSERT OR REPLACE`` does, rather than leaving the old
+        endpoints in place under new relation data.
+        """
         await cur.execute(
             f"""
             INSERT INTO {self._edges}
                 (id, source_id, target_id, relation_type, weight, created_at, metadata)
             VALUES (%s, %s, %s, %s, %s, %s::timestamptz, %s::jsonb)
             ON CONFLICT (id) DO UPDATE SET
+                source_id = EXCLUDED.source_id,
+                target_id = EXCLUDED.target_id,
                 relation_type = EXCLUDED.relation_type,
                 weight = EXCLUDED.weight,
                 metadata = EXCLUDED.metadata
+            WHERE (SELECT tenant FROM {self._nodes} WHERE id = {self._edges}.source_id)
+                  IS NOT DISTINCT FROM
+                  (SELECT tenant FROM {self._nodes} WHERE id = EXCLUDED.source_id)
             """,
             (
                 edge["id"],
@@ -514,6 +533,11 @@ class PostgresBackend:
             ),
             prepare=False,
         )
+        if cur.rowcount == 0:
+            raise TenantMismatchError(
+                f"edge {edge['id']!r} belongs to a different tenant; "
+                "refusing to overwrite it"
+            )
 
     async def save_edge(self, edge: dict[str, Any]) -> None:
         async with self._transaction() as cur:
