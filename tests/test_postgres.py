@@ -81,6 +81,7 @@ async def db(request):
         async with pool.connection() as conn:
             await conn.execute(f"DROP TABLE IF EXISTS {prefix}edges CASCADE")
             await conn.execute(f"DROP TABLE IF EXISTS {prefix}nodes CASCADE")
+            await conn.execute(f"DROP TABLE IF EXISTS {prefix}audit_log CASCADE")
         await pool.close()
 
 
@@ -594,6 +595,7 @@ async def test_a_pool_with_a_raw_cursor_factory_still_works():
         async with pool.connection() as conn:
             await conn.execute(f"DROP TABLE IF EXISTS {prefix}edges CASCADE")
             await conn.execute(f"DROP TABLE IF EXISTS {prefix}nodes CASCADE")
+            await conn.execute(f"DROP TABLE IF EXISTS {prefix}audit_log CASCADE")
         await pool.close()
 
     assert loaded is not None

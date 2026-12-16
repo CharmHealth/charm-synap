@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
@@ -71,6 +72,42 @@ class MemoryEdge:
     id: str = field(default_factory=_uuid)
     created_at: datetime = field(default_factory=_now)
     metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class AuditEvent:
+    """A durable record of a memory mutation (CH-760).
+
+    Lives in a separate append-only store from the working-memory graph, so
+    it survives eviction of the node(s) it names. ``new_id`` and ``old_id``
+    are generic rather than supersession-specific: a create event sets only
+    ``new_id``, a future evict event would set only ``old_id``, and a
+    supersession sets both.
+
+    ``tenant`` is the namespace the event belongs to (see ``synap.tenancy``).
+    The graph that writes the event sets it, and only that graph's tenant can
+    read the event back, so one tenant's audit history (and any snapshot of
+    retired content it holds) never shows in another tenant's queries.
+    """
+
+    event_type: str  # "supersession"; reserved for "create", "evict", "absorb"
+    subsystem: str  # "procedural", "semantic"
+    new_id: str | None = None
+    old_id: str | None = None
+    id: str = field(default_factory=_uuid)
+    timestamp: datetime = field(default_factory=_now)
+    metadata: dict[str, Any] = field(default_factory=dict)
+    tenant: str | None = None
+
+
+AuditSnapshot = Callable[["MemoryNode"], dict[str, Any]]
+"""What an audit record keeps of a retired version, chosen by the consumer.
+
+Called with the retired node as it was while live; the dict it returns is
+stored under the record's ``metadata["snapshot"]``. The consumer decides,
+because only it knows whether its memory holds content that must not be kept
+forever in an append-only log. With no function, the record keeps ids only.
+"""
 
 
 @dataclass

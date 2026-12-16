@@ -158,6 +158,25 @@ CREATE TABLE IF NOT EXISTS {prefix}edges (
 CREATE INDEX IF NOT EXISTS idx_{prefix}edges_source ON {prefix}edges(source_id);
 CREATE INDEX IF NOT EXISTS idx_{prefix}edges_target ON {prefix}edges(target_id);
 CREATE INDEX IF NOT EXISTS idx_{prefix}edges_type ON {prefix}edges(relation_type);
+
+-- No foreign keys to nodes/edges: an audit record must survive deletion
+-- (eviction) of the node(s) it names (CH-760).
+CREATE TABLE IF NOT EXISTS {prefix}audit_log (
+    id TEXT PRIMARY KEY,
+    event_type TEXT NOT NULL,
+    subsystem TEXT NOT NULL,
+    new_id TEXT,
+    old_id TEXT,
+    timestamp TIMESTAMPTZ NOT NULL,
+    metadata JSONB DEFAULT '{{}}'::jsonb,
+    tenant TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_{prefix}audit_new_id ON {prefix}audit_log(new_id);
+CREATE INDEX IF NOT EXISTS idx_{prefix}audit_old_id ON {prefix}audit_log(old_id);
+CREATE INDEX IF NOT EXISTS idx_{prefix}audit_timestamp ON {prefix}audit_log(timestamp);
+CREATE INDEX IF NOT EXISTS idx_{prefix}audit_tenant_timestamp
+    ON {prefix}audit_log(tenant, timestamp);
 """
 
 
@@ -172,6 +191,10 @@ _NODE_COLUMNS = frozenset({
 _EDGE_COLUMNS = frozenset({
     "id", "source_id", "target_id", "relation_type", "weight", "created_at",
     "metadata",
+})
+_AUDIT_COLUMNS = frozenset({
+    "id", "event_type", "subsystem", "new_id", "old_id", "timestamp", "metadata",
+    "tenant",
 })
 
 
@@ -250,6 +273,7 @@ class PostgresBackend:
         self._create_schema = create_schema
         self._nodes = f"{table_prefix}nodes"
         self._edges = f"{table_prefix}edges"
+        self._audit = f"{table_prefix}audit_log"
 
     # Both helpers build AsyncCursor directly rather than calling
     # conn.cursor(). conn.cursor() always instantiates the connection's
@@ -334,7 +358,7 @@ class PostgresBackend:
 
     async def _check_schema(self) -> None:
         """Refuse to start against tables that aren't the ones this backend uses."""
-        names = {"nodes": self._nodes, "edges": self._edges}
+        names = {"nodes": self._nodes, "edges": self._edges, "audit": self._audit}
         async with self._cursor() as cur:
             # Each row is labeled by which configured name it matched, not by
             # c.relname. to_regclass folds an unquoted name to lower case and
@@ -342,12 +366,15 @@ class PostgresBackend:
             # or "app.synap_" relname is not the string this backend holds.
             await cur.execute(
                 """
-                SELECT CASE WHEN a.attrelid = to_regclass(%(nodes)s)
-                            THEN 'nodes' ELSE 'edges' END AS which,
+                SELECT CASE WHEN a.attrelid = to_regclass(%(nodes)s) THEN 'nodes'
+                            WHEN a.attrelid = to_regclass(%(edges)s) THEN 'edges'
+                            ELSE 'audit' END AS which,
                        a.attname AS column_name,
                        format_type(a.atttypid, a.atttypmod) AS column_type
                 FROM pg_attribute a
-                WHERE a.attrelid IN (to_regclass(%(nodes)s), to_regclass(%(edges)s))
+                WHERE a.attrelid IN (
+                    to_regclass(%(nodes)s), to_regclass(%(edges)s), to_regclass(%(audit)s)
+                  )
                   AND a.attnum > 0 AND NOT a.attisdropped
                 """,
                 names,
@@ -383,12 +410,18 @@ class PostgresBackend:
             )
             index_row = await cur.fetchone()
         has_similarity_index = bool(index_row and index_row["present"])
-        columns: dict[str, dict[str, str]] = {self._nodes: {}, self._edges: {}}
+        columns: dict[str, dict[str, str]] = {
+            self._nodes: {}, self._edges: {}, self._audit: {},
+        }
         for row in rows:
             columns[names[row["which"]]][row["column_name"]] = row["column_type"]
 
         problems = []
-        for table, expected in ((self._nodes, _NODE_COLUMNS), (self._edges, _EDGE_COLUMNS)):
+        for table, expected in (
+            (self._nodes, _NODE_COLUMNS),
+            (self._edges, _EDGE_COLUMNS),
+            (self._audit, _AUDIT_COLUMNS),
+        ):
             if not columns[table]:
                 problems.append(f"table {table} does not exist")
                 continue
@@ -543,10 +576,41 @@ class PostgresBackend:
         async with self._transaction() as cur:
             await self._write_edge(cur, edge)
 
-    async def write_batch(
-        self, nodes: list[dict[str, Any]], edges: list[dict[str, Any]]
+    async def _write_audit_event(
+        self, cur: AsyncCursor[DictRow], event: dict[str, Any]
     ) -> None:
-        """Write nodes then edges atomically in one transaction; rolls back on error.
+        """Insert one audit event with the given cursor (for write_batch).
+
+        Plain INSERT, no ON CONFLICT: the write path is append-only, so a
+        colliding id (which should never happen — ids are random) fails
+        loudly instead of silently overwriting a prior record."""
+        await cur.execute(
+            f"""
+            INSERT INTO {self._audit}
+                (id, event_type, subsystem, new_id, old_id, timestamp, metadata, tenant)
+            VALUES (%s, %s, %s, %s, %s, %s::timestamptz, %s::jsonb, %s)
+            """,
+            (
+                event["id"],
+                event["event_type"],
+                event["subsystem"],
+                event.get("new_id"),
+                event.get("old_id"),
+                _coerce_timestamp(event.get("timestamp")),
+                json.dumps(event.get("metadata", {})),
+                event.get("tenant"),
+            ),
+            prepare=False,
+        )
+
+    async def write_batch(
+        self,
+        nodes: list[dict[str, Any]],
+        edges: list[dict[str, Any]],
+        audit_events: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """Write nodes, edges, and audit events atomically in one transaction;
+        rolls back on error.
 
         One statement per row, not executemany(): see the class docstring."""
         async with self._transaction() as cur:
@@ -554,6 +618,8 @@ class PostgresBackend:
                 await self._write_node(cur, node)
             for edge in edges:
                 await self._write_edge(cur, edge)
+            for event in audit_events or []:
+                await self._write_audit_event(cur, event)
 
     async def load_edges(
         self, node_id: str, edge_type: str | None = None
@@ -857,6 +923,51 @@ class PostgresBackend:
             rows = await cur.fetchall()
         return [_row_to_node(r) for r in rows]
 
+    # --- Audit log ---
+
+    async def query_audit_events(
+        self,
+        subject_id: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+        limit: int = 100,
+        *,
+        tenant: TenantFilter = ALL_TENANTS,
+    ) -> list[dict[str, Any]]:
+        conditions = ["1=1"]
+        params: dict[str, Any] = {"limit": limit}
+        tenant_cond = _tenant_condition("a.tenant", tenant, params)
+        if tenant_cond is not None:
+            conditions.append(tenant_cond)
+        if subject_id is not None:
+            conditions.append("(a.new_id = %(subject_id)s OR a.old_id = %(subject_id)s)")
+            params["subject_id"] = subject_id
+        if start is not None:
+            conditions.append("a.timestamp >= %(start)s::timestamptz")
+            params["start"] = _coerce_timestamp(start)
+        if end is not None:
+            conditions.append("a.timestamp <= %(end)s::timestamptz")
+            params["end"] = _coerce_timestamp(end)
+        where = " AND ".join(conditions)
+
+        # ORDER BY must name a.timestamp: a bare "timestamp" resolves to the
+        # text output alias, which sorts as a string and can't use the index.
+        async with self._cursor() as cur:
+            await cur.execute(
+                f"""
+                SELECT a.id, a.event_type, a.subsystem, a.new_id, a.old_id,
+                       a.timestamp::text AS timestamp, a.metadata, a.tenant
+                FROM {self._audit} AS a
+                WHERE {where}
+                ORDER BY a.timestamp DESC
+                LIMIT %(limit)s
+                """,
+                params,
+                prepare=False,
+            )
+            rows = await cur.fetchall()
+        return [_row_to_audit_event(r) for r in rows]
+
     async def close(self) -> None:
         """Does nothing: the pool belongs to the caller, who closes it.
 
@@ -915,4 +1026,20 @@ def _row_to_edge(row: dict[str, Any]) -> dict[str, Any]:
         "weight": row["weight"],
         "created_at": row["created_at"],
         "metadata": meta if isinstance(meta, dict) else {},
+    }
+
+
+def _row_to_audit_event(row: dict[str, Any]) -> dict[str, Any]:
+    meta = row["metadata"]
+    if isinstance(meta, str):
+        meta = json.loads(meta)
+    return {
+        "id": row["id"],
+        "event_type": row["event_type"],
+        "subsystem": row["subsystem"],
+        "new_id": row["new_id"],
+        "old_id": row["old_id"],
+        "timestamp": row["timestamp"],
+        "metadata": meta if isinstance(meta, dict) else {},
+        "tenant": row["tenant"],
     }

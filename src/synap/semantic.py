@@ -12,8 +12,17 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
+from synap._utils import take_snapshot
 from synap.protocols import EmbeddingProvider, GraphStore, LLMProvider
-from synap.types import CapacityHints, DomainResult, MemoryEdge, MemoryNode, MemoryType
+from synap.types import (
+    AuditEvent,
+    AuditSnapshot,
+    CapacityHints,
+    DomainResult,
+    MemoryEdge,
+    MemoryNode,
+    MemoryType,
+)
 
 _CONTRADICTION_PROMPT = """\
 Existing fact: {existing}
@@ -51,10 +60,12 @@ class SemanticMemory:
         graph: GraphStore,
         embedding_provider: EmbeddingProvider,
         llm_provider: LLMProvider | None = None,
+        audit_snapshot: AuditSnapshot | None = None,
     ) -> None:
         self._graph = graph
         self._embedder = embedding_provider
         self._llm = llm_provider
+        self._audit_snapshot = audit_snapshot
 
     # --- SemanticDomain protocol ---
 
@@ -151,7 +162,25 @@ class SemanticMemory:
             )
             for old in to_expire
         ]
-        await self._graph.write_batch([node, *expired], supersedes_edges)
+        # Durable record of the supersession, independent of the graph
+        # (CH-760) — it outlives both facts once either is evicted.
+        audit_events = [
+            AuditEvent(
+                event_type="supersession",
+                subsystem="semantic",
+                new_id=node.id,
+                old_id=old.id,
+                metadata=(
+                    {"snapshot": take_snapshot(self._audit_snapshot, old)}
+                    if self._audit_snapshot is not None
+                    else {}
+                ),
+            )
+            for old in to_expire
+        ]
+        await self._graph.write_batch(
+            [node, *expired], supersedes_edges, audit_events
+        )
 
         if relations:
             for source_id, relation_type, target_id in relations:

@@ -6,6 +6,7 @@ import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from synap._utils import safe_parse_json
@@ -28,6 +29,8 @@ from synap.protocols import (
 from synap.semantic import SemanticMemory
 from synap.tenancy import validate_tenant
 from synap.types import (
+    AuditEvent,
+    AuditSnapshot,
     CapacityHints,
     ConsolidationEvent,
     ConsolidationTrigger,
@@ -106,7 +109,12 @@ class CognitiveMemory:
         utility_decay_rate: float = 0.01,
         backend: StorageBackend | None = None,
         domain_factory: Callable[[GraphStore], SemanticDomain] | None = None,
+        procedural_audit_snapshot: AuditSnapshot | None = None,
     ) -> None:
+        """``procedural_audit_snapshot`` chooses what each procedure
+        supersession's audit record keeps of the retired version (see
+        AuditSnapshot); with none it keeps ids only. Facts are configured on
+        the SemanticMemory passed as ``domain``, which the consumer builds."""
         self._capacity = capacity or CapacityHints()
         self._llm = llm_provider
         self._embedder = embedding_provider
@@ -136,9 +144,11 @@ class CognitiveMemory:
             )
 
         self._domain = domain
+        self._procedural_audit_snapshot = procedural_audit_snapshot
         self._procedural = ProceduralMemory(
             graph=self._graph,
             embedding_provider=embedding_provider,
+            audit_snapshot=procedural_audit_snapshot,
         )
         self._episodic = EpisodicMemory(
             graph=self._graph,
@@ -487,6 +497,7 @@ class CognitiveMemory:
                 graph=graph,
                 embedding_provider=self._domain._embedder,
                 llm_provider=self._domain._llm,
+                audit_snapshot=self._domain._audit_snapshot,
             )
         else:
             # Reusing the root domain would read and write the untenanted
@@ -503,6 +514,7 @@ class CognitiveMemory:
             graph=graph,
             capacity=self._capacity,
             consolidation_config=self._consolidation_config,
+            procedural_audit_snapshot=self._procedural_audit_snapshot,
         )
         self._scoped[tenant] = child
         return child
@@ -579,6 +591,25 @@ class CognitiveMemory:
             total_edges=await self._graph.edge_count(),
             total_episodes=await self._episodic.episode_count(),
             pending_consolidation=len(self._consolidation._queue),
+        )
+
+    async def audit_events(
+        self,
+        subject_id: str | None = None,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        limit: int = 100,
+    ) -> list[AuditEvent]:
+        """Query the durable mutation log (CH-760).
+
+        Finds events where ``subject_id`` is either the new or the retired
+        node's id, so either side of a supersession's lineage finds it.
+        Independent of the working-memory graph: a match here does not mean
+        the node(s) it names are still present — that is the point of
+        keeping this log separate, so audit history survives eviction.
+        """
+        return await self._graph.query_audit_events(
+            subject_id=subject_id, start=start, end=end, limit=limit
         )
 
     async def evaluate(self) -> EvaluationReport:
