@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, TypeGuard
 
@@ -11,9 +12,10 @@ from synap._utils import (
     cosine_similarity,
     is_eviction_protected,
     select_evictions,
+    to_utc,
 )
 from synap.tenancy import TenantMismatchError, validate_tenant
-from synap.types import MemoryEdge, MemoryNode, MemoryType
+from synap.types import AuditEvent, MemoryEdge, MemoryNode, MemoryType
 
 
 class MemoryGraph:
@@ -36,6 +38,7 @@ class MemoryGraph:
         self._edges: dict[str, MemoryEdge] = {}
         self._outgoing: dict[str, list[str]] = defaultdict(list)
         self._incoming: dict[str, list[str]] = defaultdict(list)
+        self._audit_events: list[AuditEvent] = []
         self._utility_decay_rate = utility_decay_rate
         self._tenant: str | None = None
 
@@ -60,6 +63,7 @@ class MemoryGraph:
         view._edges = self._edges
         view._outgoing = self._outgoing
         view._incoming = self._incoming
+        view._audit_events = self._audit_events
         view._utility_decay_rate = self._utility_decay_rate
         view._tenant = validate_tenant(tenant)
         return view
@@ -103,9 +107,18 @@ class MemoryGraph:
         return node.id
 
     async def write_batch(
-        self, nodes: list[MemoryNode], edges: list[MemoryEdge]
+        self,
+        nodes: list[MemoryNode],
+        edges: list[MemoryEdge],
+        audit_events: list[AuditEvent] | None = None,
     ) -> None:
-        """Add nodes then edges atomically: on any failure, nothing is applied."""
+        """Add nodes then edges atomically: on any failure, nothing is applied.
+
+        Audit events are appended to a separate in-memory list (never read by
+        match/retrieve) in the same all-or-nothing batch, for parity with the
+        persistent backends — though, since this graph has no persistence to
+        begin with, they don't outlive the process either.
+        """
         node_backup = dict(self._nodes)
         edge_backup = dict(self._edges)
         out_backup = defaultdict(list, {k: list(v) for k, v in self._outgoing.items()})
@@ -115,11 +128,14 @@ class MemoryGraph:
         # caller's object, not in these containers — revert it too, or a
         # failed write would still leave the node looking written.
         original_tenants = [(node, node.tenant) for node in nodes]
+        audit_backup = list(self._audit_events)
+        stamped_audit = [self._stamp_audit(e) for e in (audit_events or [])]
         try:
             for node in nodes:
                 await self.add_node(node)
             for edge in edges:
                 await self.add_edge(edge)
+            self._audit_events.extend(stamped_audit)
         except Exception:
             # In place, not rebinding: scoped views share these containers.
             self._nodes.clear()
@@ -130,6 +146,7 @@ class MemoryGraph:
             self._outgoing.update(out_backup)
             self._incoming.clear()
             self._incoming.update(in_backup)
+            self._audit_events[:] = audit_backup
             for node, tenant in original_tenants:
                 node.tenant = tenant
             raise
@@ -403,3 +420,45 @@ class MemoryGraph:
             candidates.append((sim, node))
         candidates.sort(key=lambda x: x[0], reverse=True)
         return [node for _, node in candidates[:limit]]
+
+    # --- Audit log ---
+
+    def _stamp_audit(self, event: AuditEvent) -> AuditEvent:
+        """A copy of ``event`` bound to this graph's tenant.
+
+        A copy, so the stored record can't be changed later through the
+        caller's object. An event already marked with another tenant is
+        refused, as ``add_node`` refuses a node.
+        """
+        if event.tenant is not None and event.tenant != self._tenant:
+            raise TenantMismatchError(
+                f"audit event {event.id!r} is tenant {event.tenant!r}; this graph "
+                f"is tenant {self._tenant!r}"
+            )
+        return replace(event, tenant=self._tenant, metadata=dict(event.metadata))
+
+    async def query_audit_events(
+        self,
+        subject_id: str | None = None,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        limit: int = 100,
+    ) -> list[AuditEvent]:
+        lo = to_utc(start) if start is not None else None
+        hi = to_utc(end) if end is not None else None
+        results = []
+        events = sorted(self._audit_events, key=lambda e: to_utc(e.timestamp), reverse=True)
+        for event in events:
+            if event.tenant != self._tenant:
+                continue
+            ts = to_utc(event.timestamp)
+            if subject_id is not None and subject_id not in (event.new_id, event.old_id):
+                continue
+            if lo is not None and ts < lo:
+                continue
+            if hi is not None and ts > hi:
+                continue
+            results.append(event)
+            if len(results) >= limit:
+                break
+        return results

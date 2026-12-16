@@ -11,10 +11,11 @@ from synap._utils import (
     compute_decay_score,
     is_eviction_protected,
     select_evictions,
+    to_utc,
 )
 from synap.protocols import AsyncStorageBackend, StorageBackend
 from synap.tenancy import TenantMismatchError, validate_tenant
-from synap.types import MemoryEdge, MemoryNode, MemoryType
+from synap.types import AuditEvent, MemoryEdge, MemoryNode, MemoryType
 
 # Re-exported for callers that import it from here; canonical home is synap._utils.
 __all__ = ["PersistentGraph", "compute_decay_score"]
@@ -95,6 +96,32 @@ def _dict_to_edge(d: dict[str, Any]) -> MemoryEdge:
         weight=d.get("weight", 1.0),
         created_at=_parse_dt(d.get("created_at")),
         metadata=_as_dict(d.get("metadata")),
+    )
+
+
+def _audit_event_to_dict(event: AuditEvent) -> dict[str, Any]:
+    return {
+        "id": event.id,
+        "event_type": event.event_type,
+        "subsystem": event.subsystem,
+        "new_id": event.new_id,
+        "old_id": event.old_id,
+        "timestamp": to_utc(event.timestamp).isoformat(),
+        "metadata": event.metadata,
+        "tenant": event.tenant,
+    }
+
+
+def _dict_to_audit_event(d: dict[str, Any]) -> AuditEvent:
+    return AuditEvent(
+        id=d["id"],
+        event_type=d["event_type"],
+        subsystem=d["subsystem"],
+        new_id=d.get("new_id"),
+        old_id=d.get("old_id"),
+        timestamp=_parse_dt(d.get("timestamp")),
+        metadata=_as_dict(d.get("metadata")),
+        tenant=d.get("tenant"),
     )
 
 
@@ -243,12 +270,20 @@ class PersistentGraph:
         return node.id
 
     async def write_batch(
-        self, nodes: list[MemoryNode], edges: list[MemoryEdge]
+        self,
+        nodes: list[MemoryNode],
+        edges: list[MemoryEdge],
+        audit_events: list[AuditEvent] | None = None,
     ) -> None:
-        """Persist nodes then edges in one transaction when the backend supports it.
+        """Persist nodes, edges, and audit events in one transaction when the
+        backend supports it.
 
         Falls back to sequential (non-atomic) writes for backends without
-        write_batch — the in-memory graph and any future minimal backend.
+        write_batch — the in-memory graph and any future minimal backend. An
+        audit event recorded this way would not land atomically with the
+        mutation it documents, so a backend without write_batch that is asked
+        to record one fails loudly here rather than silently dropping it or
+        pretending it was atomic.
         """
         node_dicts = [self._stamp(n) for n in nodes]
         for n in nodes:
@@ -259,9 +294,17 @@ class PersistentGraph:
                 if end not in batch_ids and await self._load_visible(end) is None:
                     raise KeyError(f"Node {end} not in graph")
         edge_dicts = [_edge_to_dict(e) for e in edges]
+        audit_dicts = [self._stamp_audit(e) for e in (audit_events or [])]
         if hasattr(self._backend, "write_batch"):
-            await self._call(self._backend.write_batch, node_dicts, edge_dicts)
+            await self._call(
+                self._backend.write_batch, node_dicts, edge_dicts, audit_dicts
+            )
         else:
+            if audit_dicts:
+                raise NotImplementedError(
+                    f"{type(self._backend).__name__} has no write_batch, so audit "
+                    "events can't be written atomically with this mutation"
+                )
             for d in node_dicts:
                 await self._call(self._backend.save_node, d)
             for d in edge_dicts:
@@ -494,6 +537,40 @@ class PersistentGraph:
             tenant=self._tenant,
         )
         return [_dict_to_node(d) for d in results]
+
+    # --- Audit log ---
+
+    def _stamp_audit(self, event: AuditEvent) -> dict[str, Any]:
+        """The stored form of ``event``, bound to this graph's tenant.
+
+        An event already marked with another tenant is refused, as ``_stamp``
+        refuses a node. The caller's object is left as it is.
+        """
+        if event.tenant is not None and event.tenant != self._tenant:
+            raise TenantMismatchError(
+                f"audit event {event.id!r} is tenant {event.tenant!r}; this graph "
+                f"is tenant {self._tenant!r}"
+            )
+        d = _audit_event_to_dict(event)
+        d["tenant"] = self._tenant
+        return d
+
+    async def query_audit_events(
+        self,
+        subject_id: str | None = None,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        limit: int = 100,
+    ) -> list[AuditEvent]:
+        results = await self._call(
+            self._backend.query_audit_events,
+            subject_id,
+            to_utc(start).isoformat() if start else None,
+            to_utc(end).isoformat() if end else None,
+            limit,
+            tenant=self._tenant,
+        )
+        return [_dict_to_audit_event(d) for d in results]
 
     def close(self) -> None:
         if hasattr(self._backend, "close"):

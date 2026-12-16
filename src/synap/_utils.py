@@ -4,9 +4,48 @@ from __future__ import annotations
 
 import json
 import math
+from datetime import UTC, datetime
 from typing import Any
 
-from synap.types import MemoryType
+from synap.types import AuditSnapshot, MemoryNode, MemoryType
+
+
+def take_snapshot(snapshot: AuditSnapshot, node: MemoryNode) -> dict[str, Any]:
+    """Run the consumer's snapshot function and check that the result can be stored.
+
+    Raises rather than writing the supersession without the snapshot: the
+    consumer asked for the content, and its likely failures (a value JSON
+    can't hold, a missing key) are bugs that fail the same way every time, so
+    skipping would leave a silent gap on every run instead of one visible
+    error. The JSON round trip runs on every graph, the in-memory one
+    included, so a function that only works in memory fails in tests rather
+    than first in production.
+    """
+    result = snapshot(node)
+    if not isinstance(result, dict):
+        raise TypeError(
+            f"audit snapshot function returned {type(result).__name__}, "
+            f"expected a dict (retired node {node.id})"
+        )
+    try:
+        return json.loads(json.dumps(result))
+    except (TypeError, ValueError) as exc:
+        raise TypeError(
+            f"audit snapshot for retired node {node.id} can't be stored as "
+            f"JSON: {exc}"
+        ) from exc
+
+
+def to_utc(dt: datetime) -> datetime:
+    """Pin a datetime to UTC, reading a naive one as UTC.
+
+    SQLite and Kuzu store audit timestamps as ISO strings and compare them as
+    strings, which only orders correctly when every value has the same offset.
+    Naive is read as UTC to match the Postgres backend's _coerce_timestamp.
+    """
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 def is_eviction_protected(node_type: str, metadata: dict[str, Any] | None) -> bool:

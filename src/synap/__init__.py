@@ -18,6 +18,8 @@ from synap.protocols import (
 from synap.semantic import SemanticMemory, SemanticResult
 from synap.tenancy import ALL_TENANTS, TenantMismatchError
 from synap.types import (
+    AuditEvent,
+    AuditSnapshot,
     CapacityHints,
     ConsolidationEvent,
     ConsolidationTrigger,
@@ -35,6 +37,8 @@ from synap.types import (
 __all__ = [
     "ALL_TENANTS",
     "AsyncStorageBackend",
+    "AuditEvent",
+    "AuditSnapshot",
     "Bootstrap",
     "CapacityHints",
     "CognitiveMemory",

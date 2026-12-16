@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `AuditEvent`, a durable record of a memory mutation (CH-760). Separate from the working-memory graph — a new `audit_log` table (SQLite, Postgres) or `AuditEvent` node table (Kuzu) with no foreign key or relationship to the node(s) it names, so it survives their eviction. `ProceduralMemory.register()` and `SemanticMemory.store()` write one on every supersession, in the same transaction as the version it retires (`write_batch` now takes an optional third argument, `audit_events`). Query it with `CognitiveMemory.audit_events(subject_id=..., start=..., end=...)`, which matches an id on either side of a supersession's lineage (the new version or the one it retired).
+- `StorageBackend`/`AsyncStorageBackend` protocol method `query_audit_events(subject_id, start, end, limit, *, tenant)`, implemented by all three backends.
+- Audit records are scoped to a tenant, like nodes. A scoped graph writes its own tenant on every audit record (`AuditEvent.tenant`) and refuses a record already marked with another tenant. `audit_events()` on a scoped memory returns only that tenant's records, and the unscoped memory returns only untenanted ones. The filter runs inside each backend query. A scoped `CognitiveMemory` keeps the root's snapshot functions, for procedures and for a rebuilt `SemanticMemory` domain.
+- `AuditEvent` is exported from the `synap` package.
+- The consumer chooses what an audit record keeps of the retired version, with an `AuditSnapshot` function: `CognitiveMemory(..., procedural_audit_snapshot=fn)` for procedures, `SemanticMemory(..., audit_snapshot=fn)` for facts. The function gets the retired node as it was while live, and the dict it returns is stored in the record's `metadata["snapshot"]`. With no function (the default) a record keeps ids only. The choice belongs to the consumer because only it knows whether its memory holds content, such as patient information, that must not be kept forever in an append-only log. If the function raises, or returns something that isn't a dict or can't be stored as JSON, the supersession fails and nothing is written. Skipping the snapshot would leave a gap on every run, for a consumer that asked for the content. The JSON check runs on the in-memory graph too, so a function that only works in memory fails in tests.
+
+### Changed
+
+- **Breaking:** `PostgresBackend(..., create_schema=False)` now requires a `{prefix}audit_log` table, including its `tenant` column. `schema_sql()` includes it, and `init()` refuses to start without it, naming the missing table. A deployment whose migrations were written from an earlier `schema_sql()` must add the table (the `CREATE TABLE ... audit_log` and its four indexes in `schema_sql()`) before upgrading. With `create_schema=True` it is created automatically.
+- **Breaking:** `GraphStore.write_batch()` (and every implementation: `MemoryGraph`, `PersistentGraph`, `KuzuBackend`, `SQLiteBackend`, `PostgresBackend`) takes an optional third argument, `audit_events`. Existing two-argument calls are unaffected. A backend without `write_batch` (none of the three shipped ones) now raises if asked to record an audit event, rather than silently writing it non-atomically or dropping it.
+
 ## [0.4.0] - 2026-12-12
 
 ### Added

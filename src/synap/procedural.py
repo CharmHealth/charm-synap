@@ -5,8 +5,16 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any
 
+from synap._utils import take_snapshot
 from synap.protocols import EmbeddingProvider, GraphStore
-from synap.types import MemoryEdge, MemoryNode, MemoryType, Procedure
+from synap.types import (
+    AuditEvent,
+    AuditSnapshot,
+    MemoryEdge,
+    MemoryNode,
+    MemoryType,
+    Procedure,
+)
 
 
 class ProceduralMemory:
@@ -21,9 +29,11 @@ class ProceduralMemory:
         self,
         graph: GraphStore,
         embedding_provider: EmbeddingProvider,
+        audit_snapshot: AuditSnapshot | None = None,
     ) -> None:
         self._graph = graph
         self._embedder = embedding_provider
+        self._audit_snapshot = audit_snapshot
         self._procedures: dict[str, Procedure] = {}
         self._task_type_index: dict[str, str] = {}
 
@@ -59,6 +69,7 @@ class ProceduralMemory:
         )
         nodes = [node]
         edges: list[MemoryEdge] = []
+        audit_events: list[AuditEvent] = []
         for old_node in retiring:
             # Tombstone the retired version intrinsically (status), and keep
             # the supersedes edge for lineage. Status reads consult the flag,
@@ -76,10 +87,24 @@ class ProceduralMemory:
                     relation_type="supersedes",
                 )
             )
+            # Durable record of the supersession, independent of the graph
+            # (CH-760) — it outlives both versions once either is evicted.
+            audit_meta: dict[str, Any] = {"task_type": procedure.task_type}
+            if self._audit_snapshot is not None:
+                audit_meta["snapshot"] = take_snapshot(self._audit_snapshot, old_node)
+            audit_events.append(
+                AuditEvent(
+                    event_type="supersession",
+                    subsystem="procedural",
+                    new_id=procedure.id,
+                    old_id=old_node.id,
+                    metadata=audit_meta,
+                )
+            )
 
         # One atomic write: the new version, the retired flag on the old version,
-        # and the lineage edge land together or not at all.
-        await self._graph.write_batch(nodes, edges)
+        # the lineage edge, and the audit record land together or not at all.
+        await self._graph.write_batch(nodes, edges, audit_events)
 
         self._procedures[procedure.id] = procedure
         self._task_type_index[procedure.task_type] = procedure.id

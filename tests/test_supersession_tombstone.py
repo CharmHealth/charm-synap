@@ -123,10 +123,10 @@ async def test_semantic_supersession_applies_wholly():
 class _SupersessionWriteFails(MemoryGraph):
     """Fails the multi-node write (the supersession), leaving plain stores alone."""
 
-    async def write_batch(self, nodes, edges):
+    async def write_batch(self, nodes, edges, audit_events=None):
         if len(nodes) > 1:
             raise RuntimeError("boom during supersession write")
-        return await super().write_batch(nodes, edges)
+        return await super().write_batch(nodes, edges, audit_events)
 
 
 async def test_semantic_supersession_is_atomic_on_write_failure():
@@ -142,6 +142,9 @@ async def test_semantic_supersession_is_atomic_on_write_failure():
     v1 = await graph.get_node(v1_id)
     assert v1.valid_until is None, "old fact expired despite the write failing"
     assert await sem._is_current(v1, _now())
+    assert await graph.query_audit_events() == [], (
+        "audit record landed despite the write failing"
+    )
 
 
 async def test_procedural_register_supersession_is_atomic():
@@ -158,6 +161,9 @@ async def test_procedural_register_supersession_is_atomic():
 
     old = await graph.get_node(v1.id)
     assert old.metadata.get("superseded") is not True, "retired flag survived rollback"
+    assert await graph.query_audit_events() == [], (
+        "audit record landed despite the write failing"
+    )
 
 
 async def test_procedural_tombstone_persists_and_survives_over_kuzu(tmp_path):

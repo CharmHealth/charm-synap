@@ -106,6 +106,7 @@ async def test_postgres_migrates_store_missing_temporal_columns():
     async with pool.connection() as conn:
         await conn.execute(f"DROP TABLE IF EXISTS {prefix}edges CASCADE")
         await conn.execute(f"DROP TABLE IF EXISTS {prefix}nodes CASCADE")
+        await conn.execute(f"DROP TABLE IF EXISTS {prefix}audit_log CASCADE")
     await pool.close()
 
     assert loaded is not None
