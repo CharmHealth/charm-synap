@@ -184,6 +184,7 @@ async def test_query_respects_limit(backend):
     await _call(backend, "write_batch", [], [], events)
 
     assert len(await _call(backend, "query_audit_events", limit=2)) == 2
+    assert await _call(backend, "query_audit_events", limit=0) == []
 
 
 async def test_audit_write_is_append_only(backend):
@@ -320,6 +321,7 @@ async def test_memorygraph_audit_time_range_and_limit():
 
     newest_only = await graph.query_audit_events(limit=1)
     assert [e.new_id for e in newest_only] == ["n3"]
+    assert await graph.query_audit_events(limit=0) == []
 
 
 # --- Integration: the two call sites that produce events ---
@@ -545,8 +547,11 @@ def _raises(node: MemoryNode) -> dict:
         # Works in memory without the check; json.dumps fails on every real backend.
         (lambda n: {"retired_at": n.created_at}, TypeError),
         (lambda n: [n.id], TypeError),
+        # Python's json accepts these by default; Postgres jsonb refuses them.
+        (lambda n: {"score": float("nan")}, TypeError),
+        (lambda n: {"scores": [float("-inf")]}, TypeError),
     ],
-    ids=["raises", "not-json", "not-a-dict"],
+    ids=["raises", "not-json", "not-a-dict", "nan", "infinity"],
 )
 async def test_bad_snapshot_fails_the_procedure_supersession(snapshot, error):
     graph = MemoryGraph()
@@ -576,6 +581,57 @@ async def test_bad_snapshot_fails_the_fact_supersession():
     assert (await graph.get_node(v1_id)).valid_until is None
     assert await graph.query_audit_events() == []
     assert await graph.node_count() == 1  # the replacement fact wasn't written
+
+
+# --- Custom write_batch written before audit_events existed ---
+
+
+class _TwoArgBackend(SQLiteBackend):
+    def write_batch(self, nodes, edges):
+        super().write_batch(nodes, edges)
+
+
+class _TwoArgGraph(MemoryGraph):
+    async def write_batch(self, nodes, edges):
+        await super().write_batch(nodes, edges)
+
+
+@pytest.fixture(params=["backend", "graph"])
+def two_arg_graph(request, tmp_path):
+    if request.param == "graph":
+        yield _TwoArgGraph()
+        return
+    b = _TwoArgBackend(tmp_path / "graph.db")
+    try:
+        yield PersistentGraph(backend=b)
+    finally:
+        b.close()
+
+
+async def test_two_argument_write_batch_works_when_nothing_is_retired(two_arg_graph):
+    proc = ProceduralMemory(two_arg_graph, FakeEmbedder())
+    sem = SemanticMemory(two_arg_graph, FakeEmbedder())
+
+    v1 = _proc("classify", "v1", ["a"])
+    await proc.register(v1)
+    fact_id = await sem.store("Policy X is in effect")
+
+    assert await two_arg_graph.get_node(v1.id) is not None
+    assert await two_arg_graph.get_node(fact_id) is not None
+
+
+async def test_two_argument_write_batch_fails_a_supersession(two_arg_graph):
+    """It can't record the audit event, so nothing is written: the event must
+    not be dropped to make the call fit."""
+    proc = ProceduralMemory(two_arg_graph, FakeEmbedder())
+    v1 = _proc("classify", "v1", ["a"])
+    await proc.register(v1)
+
+    with pytest.raises(TypeError):
+        await proc.register(_proc("classify", "v2", ["b"]))
+
+    assert (await two_arg_graph.get_node(v1.id)).metadata.get("superseded") is not True
+    assert await two_arg_graph.node_count() == 1
 
 
 # --- Tenancy: one tenant's audit history stays out of another's reads ---

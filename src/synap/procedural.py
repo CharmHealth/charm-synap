@@ -104,7 +104,10 @@ class ProceduralMemory:
 
         # One atomic write: the new version, the retired flag on the old version,
         # the lineage edge, and the audit record land together or not at all.
-        await self._graph.write_batch(nodes, edges, audit_events)
+        # The audit argument is left out when nothing was retired, so a custom
+        # graph whose write_batch predates it can still register procedures.
+        audit_args = [audit_events] if audit_events else []
+        await self._graph.write_batch(nodes, edges, *audit_args)
 
         self._procedures[procedure.id] = procedure
         self._task_type_index[procedure.task_type] = procedure.id

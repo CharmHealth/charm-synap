@@ -446,9 +446,11 @@ class MemoryGraph:
     ) -> list[AuditEvent]:
         lo = to_utc(start) if start is not None else None
         hi = to_utc(end) if end is not None else None
-        results = []
+        results: list[AuditEvent] = []
         events = sorted(self._audit_events, key=lambda e: to_utc(e.timestamp), reverse=True)
         for event in events:
+            if len(results) >= limit:
+                break
             if event.tenant != self._tenant:
                 continue
             ts = to_utc(event.timestamp)
@@ -459,6 +461,4 @@ class MemoryGraph:
             if hi is not None and ts > hi:
                 continue
             results.append(event)
-            if len(results) >= limit:
-                break
         return results

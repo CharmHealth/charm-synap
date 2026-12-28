@@ -19,7 +19,8 @@ def take_snapshot(snapshot: AuditSnapshot, node: MemoryNode) -> dict[str, Any]:
     skipping would leave a silent gap on every run instead of one visible
     error. The JSON round trip runs on every graph, the in-memory one
     included, so a function that only works in memory fails in tests rather
-    than first in production.
+    than first in production. NaN and Infinity are refused for the same
+    reason: Python's json writes them, but Postgres jsonb rejects them.
     """
     result = snapshot(node)
     if not isinstance(result, dict):
@@ -28,7 +29,7 @@ def take_snapshot(snapshot: AuditSnapshot, node: MemoryNode) -> dict[str, Any]:
             f"expected a dict (retired node {node.id})"
         )
     try:
-        return json.loads(json.dumps(result))
+        return json.loads(json.dumps(result, allow_nan=False))
     except (TypeError, ValueError) as exc:
         raise TypeError(
             f"audit snapshot for retired node {node.id} can't be stored as "

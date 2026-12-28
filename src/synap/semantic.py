@@ -178,8 +178,11 @@ class SemanticMemory:
             )
             for old in to_expire
         ]
+        # Left out when nothing was retired, so a custom graph whose
+        # write_batch predates audit_events can still store facts.
+        audit_args = [audit_events] if audit_events else []
         await self._graph.write_batch(
-            [node, *expired], supersedes_edges, audit_events
+            [node, *expired], supersedes_edges, *audit_args
         )
 
         if relations:

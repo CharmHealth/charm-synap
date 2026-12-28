@@ -296,8 +296,12 @@ class PersistentGraph:
         edge_dicts = [_edge_to_dict(e) for e in edges]
         audit_dicts = [self._stamp_audit(e) for e in (audit_events or [])]
         if hasattr(self._backend, "write_batch"):
+            # Passed only when there is something to record, so a custom
+            # backend whose write_batch predates audit_events keeps working
+            # for every other write.
+            audit_args = [audit_dicts] if audit_dicts else []
             await self._call(
-                self._backend.write_batch, node_dicts, edge_dicts, audit_dicts
+                self._backend.write_batch, node_dicts, edge_dicts, *audit_args
             )
         else:
             if audit_dicts:
