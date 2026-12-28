@@ -32,6 +32,47 @@ async def test_add_edge_validates_nodes(graph: MemoryGraph):
         pass
 
 
+async def test_add_edge_reusing_id_with_a_new_endpoint_drops_the_stale_index_entry(
+    graph: MemoryGraph,
+):
+    n1 = MemoryNode(content="a", node_type=MemoryType.SEMANTIC)
+    n2 = MemoryNode(content="b", node_type=MemoryType.SEMANTIC)
+    n3 = MemoryNode(content="c", node_type=MemoryType.SEMANTIC)
+    await graph.add_node(n1)
+    await graph.add_node(n2)
+    await graph.add_node(n3)
+
+    edge = MemoryEdge(source_id=n1.id, target_id=n2.id, relation_type="rel")
+    await graph.add_edge(edge)
+    assert [n.id for n in await graph.neighbors(n1.id)] == [n2.id]
+
+    # Re-save the same id, now from n3 instead of n1.
+    moved = MemoryEdge(id=edge.id, source_id=n3.id, target_id=n2.id, relation_type="rel")
+    await graph.add_edge(moved)
+
+    assert await graph.neighbors(n1.id) == []
+    assert [n.id for n in await graph.neighbors(n3.id)] == [n2.id]
+    assert await graph.edge_count() == 1
+
+
+async def test_add_edge_resaving_the_same_endpoint_does_not_duplicate_the_index(
+    graph: MemoryGraph,
+):
+    n1 = MemoryNode(content="a", node_type=MemoryType.SEMANTIC)
+    n2 = MemoryNode(content="b", node_type=MemoryType.SEMANTIC)
+    await graph.add_node(n1)
+    await graph.add_node(n2)
+
+    edge = MemoryEdge(source_id=n1.id, target_id=n2.id, relation_type="rel")
+    await graph.add_edge(edge)
+    await graph.add_edge(
+        MemoryEdge(id=edge.id, source_id=n1.id, target_id=n2.id, relation_type="rel", weight=2.0)
+    )
+
+    assert [n.id for n in await graph.neighbors(n1.id)] == [n2.id]
+    assert await graph.edge_count() == 1
+
+
 async def test_neighbors(graph: MemoryGraph):
     n1 = MemoryNode(content="a", node_type=MemoryType.SEMANTIC)
     n2 = MemoryNode(content="b", node_type=MemoryType.SEMANTIC)

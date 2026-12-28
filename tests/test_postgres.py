@@ -109,6 +109,23 @@ async def test_save_and_load_edge(db: PostgresBackend):
     assert edges[0]["relation_type"] == "related_to"
 
 
+async def test_upsert_edge_moves_source_and_target(db: PostgresBackend):
+    """A same-tenant id reuse with a different endpoint must fully replace
+    the row (parity with SQLite's INSERT OR REPLACE), not just update the
+    relation's own fields while leaving the old endpoints in place."""
+    await db.save_node(_make_node("n1"))
+    await db.save_node(_make_node("n2"))
+    await db.save_node(_make_node("n3"))
+    await db.save_edge(_make_edge("e1", "n1", "n2"))
+
+    await db.save_edge(_make_edge("e1", "n3", "n2"))
+
+    assert await db.load_edges("n1") == []
+    edges = await db.load_edges("n3")
+    assert len(edges) == 1
+    assert edges[0]["source_id"] == "n3"
+
+
 async def test_load_edges_filtered_by_type(db: PostgresBackend):
     await db.save_node(_make_node("n1"))
     await db.save_node(_make_node("n2"))
@@ -462,6 +479,67 @@ async def test_the_planner_uses_that_index_for_the_search_query(db: PostgresBack
     assert "embedding <=>" in plan, plan
     assert "Seq Scan" not in plan, plan
 
+async def test_scoped_similarity_search_finds_a_small_tenants_far_result(
+    request,
+):
+    """Proves the recall fix, not just that isolation holds.
+
+    A plain HNSW scan returns at most ``hnsw.ef_search`` candidates and
+    filters afterwards; it does not keep searching if none of them pass the
+    filter. With ``ef_search`` turned down and a big tenant's nodes filling
+    that whole candidate budget, a small tenant's one far node never gets
+    considered — confirmed directly against raw SQL before writing this test
+    (``EXPLAIN ANALYZE`` on the equivalent query returns 0 rows at
+    ``ef_search=1``). A scoped ``similarity_search`` avoids the HNSW index
+    entirely: it filters to the tenant's rows first (a tenant-filtered
+    ``MATERIALIZED`` CTE) and ranks exactly within those, so this holds
+    regardless of ``ef_search`` or pgvector's iterative-scan support.
+
+    Two things a smaller/cheaper test would miss:
+    - ``enable_seqscan = off`` alone is not enough: without it, a sufficiently
+      bad plan could in principle still fall back to a sequential scan and
+      mask a regression back to the HNSW-index path. Forcing it off, with
+      ``ef_search`` turned down, is what makes this test fail if the recall
+      fix regresses.
+    - A pool resets session GUCs between checkouts of different physical
+      connections, which would silently revert ``ef_search``/
+      ``enable_seqscan`` before the search ever runs; ``max_size=1`` forces
+      every checkout, including the backend's own internal ones, onto the
+      one connection the settings below were set on.
+    """
+    from psycopg_pool import AsyncConnectionPool
+
+    prefix = _prefix(request)
+    pool = AsyncConnectionPool(DSN, min_size=1, max_size=1, open=False)
+    await pool.open(wait=True, timeout=30)
+    backend = PostgresBackend(pool, embedding_dim=3, table_prefix=prefix)
+    await backend.init()
+    try:
+        async with pool.connection() as conn:
+            await conn.execute("SET enable_seqscan = off")
+            await conn.execute("SET hnsw.ef_search = 1")
+
+        query = [1.0, 0.0, 0.0]
+        # Big tenant: fills the (tiny) ef_search candidate budget on its own.
+        for i in range(10):
+            node = _make_node(f"big{i}", embedding=[1.0, 0.0005 * i, 0.0])
+            node["tenant"] = "big"
+            await backend.save_node(node)
+        # Small tenant: one node far from the query -- never an ANN candidate
+        # at this ef_search, but the only node under this tenant.
+        small = _make_node("small0", embedding=[0.0, 0.0, 1.0])
+        small["tenant"] = "small"
+        await backend.save_node(small)
+
+        results = await backend.similarity_search(query, limit=1, tenant="small")
+        assert [r["id"] for r in results] == ["small0"]
+    finally:
+        async with pool.connection() as conn:
+            await conn.execute(f"DROP TABLE IF EXISTS {prefix}edges CASCADE")
+            await conn.execute(f"DROP TABLE IF EXISTS {prefix}nodes CASCADE")
+        await pool.close()
+
+
 async def test_a_dimension_over_the_hnsw_limit_is_refused_at_construction(db: PostgresBackend):
     """The ceiling is new, so it needs to fail where a reader can see why.
 
@@ -532,3 +610,53 @@ async def test_close_leaves_the_callers_pool_open(db: PostgresBackend):
         assert await cur.fetchone() == (1,)
     await db.save_node(_make_node())
     assert await db.load_node("n1") is not None
+
+
+# --- Forward migration -------------------------------------------------------
+
+
+async def test_store_without_tenant_column_migrates(request):
+    """Mirrors ``test_sqlite_store_without_tenant_column_migrates`` and the
+    Kùzu equivalent in ``test_tenancy.py``: a store built before the tenant
+    column existed must pick it up on ``init()``, with its rows untenanted."""
+    prefix = _prefix(request)
+    pool = await open_pool(DSN)
+    try:
+        async with pool.connection() as conn:
+            await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+            await conn.execute(
+                f"CREATE TABLE {prefix}nodes (id TEXT PRIMARY KEY, "
+                "node_type TEXT NOT NULL, content TEXT NOT NULL, "
+                "embedding vector(3), utility_score DOUBLE PRECISION DEFAULT 1.0, "
+                "access_count INTEGER DEFAULT 0, created_at TIMESTAMPTZ NOT NULL, "
+                "last_accessed TIMESTAMPTZ NOT NULL, "
+                "metadata JSONB DEFAULT '{}'::jsonb)"
+            )
+            await conn.execute(
+                f"CREATE TABLE {prefix}edges (id TEXT PRIMARY KEY, "
+                f"source_id TEXT NOT NULL REFERENCES {prefix}nodes(id) ON DELETE CASCADE, "
+                f"target_id TEXT NOT NULL REFERENCES {prefix}nodes(id) ON DELETE CASCADE, "
+                "relation_type TEXT NOT NULL, weight DOUBLE PRECISION DEFAULT 1.0, "
+                "created_at TIMESTAMPTZ NOT NULL, "
+                "metadata JSONB DEFAULT '{}'::jsonb)"
+            )
+            await conn.execute(
+                f"INSERT INTO {prefix}nodes "
+                "(id, node_type, content, created_at, last_accessed) "
+                "VALUES ('old', 'semantic', 'c', now(), now())"
+            )
+
+        backend = PostgresBackend(pool, embedding_dim=3, table_prefix=prefix)
+        await backend.init()
+        # Pre-existing rows are untenanted: visible unscoped, hidden scoped.
+        assert [n["id"] for n in await backend.query_nodes(tenant=None)] == ["old"]
+        assert await backend.query_nodes(tenant="A") == []
+        old = await backend.load_node("old")
+        assert old is not None
+        await backend.save_node({**old, "id": "new", "tenant": "A"})
+        assert [n["id"] for n in await backend.query_nodes(tenant="A")] == ["new"]
+    finally:
+        async with pool.connection() as conn:
+            await conn.execute(f"DROP TABLE IF EXISTS {prefix}edges CASCADE")
+            await conn.execute(f"DROP TABLE IF EXISTS {prefix}nodes CASCADE")
+        await pool.close()
