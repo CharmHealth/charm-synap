@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `PostgresBackend(..., create_schema=False)` now requires a `{prefix}audit_log` table, including its `tenant` column. `schema_sql()` includes it, and `init()` refuses to start without it, naming the missing table. A deployment whose migrations were written from an earlier `schema_sql()` must add the table (the `CREATE TABLE ... audit_log` and its four indexes in `schema_sql()`) before upgrading. With `create_schema=True` it is created automatically.
 - **Breaking:** `GraphStore.write_batch()` (and every implementation: `MemoryGraph`, `PersistentGraph`, `KuzuBackend`, `SQLiteBackend`, `PostgresBackend`) takes an optional third argument, `audit_events`. Existing two-argument calls are unaffected. A custom backend or graph whose `write_batch` takes only two arguments keeps working for writes that retire nothing, because synap passes `audit_events` only when there is something to record; a supersession on one raises `TypeError` and writes nothing. A backend without `write_batch` (none of the three shipped ones) now raises if asked to record an audit event, rather than silently writing it non-atomically or dropping it.
 
-## [0.4.0] - 2026-12-12
+## [0.4.0] - 2026-12-28
 
 ### Added
 
