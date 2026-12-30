@@ -80,6 +80,7 @@ ignore = ["E501"]
 # Atomicity tests assert that *any* failure rolls back; the exception type is
 # secondary and varies by backend.
 "tests/test_episode_atomicity.py" = ["B017"]
+"tests/test_audit_log.py" = ["B017"]
 # Postgres tests import the psycopg helper after an importorskip guard (E402), and
 # assert a broad failure on the write path (B017).
 "tests/test_postgres.py" = ["B017", "E402"]

@@ -15,6 +15,13 @@ from synap.tenancy import ALL_TENANTS, TenantFilter, TenantMismatchError
 # ---------------------------------------------------------------------------
 # Schema constants
 # ---------------------------------------------------------------------------
+#
+# No SQL-style "--" comments inside this string: Kuzu's Cypher parser doesn't
+# recognize them, and _ensure_schema's "table already exists" RuntimeError
+# swallow would silently absorb the resulting parse error, leaving the table
+# never created. AuditEvent (CH-760) is a standalone node table with no
+# relationship to MemoryNode, so an audit record survives deletion (eviction)
+# of the node(s) it names.
 
 _SCHEMA_SQL = """
 CREATE NODE TABLE IF NOT EXISTS MemoryNode(
@@ -39,6 +46,18 @@ CREATE REL TABLE IF NOT EXISTS MemoryEdge(
     weight DOUBLE DEFAULT 1.0,
     created_at STRING,
     metadata STRING DEFAULT '{{}}'
+);
+
+CREATE NODE TABLE IF NOT EXISTS AuditEvent(
+    id STRING,
+    event_type STRING,
+    subsystem STRING,
+    new_id STRING,
+    old_id STRING,
+    timestamp STRING,
+    metadata STRING DEFAULT '{{}}',
+    tenant STRING,
+    PRIMARY KEY(id)
 );
 """
 
@@ -294,10 +313,41 @@ class KuzuBackend:
         """Create an edge between existing nodes."""
         self._write_edge(self._conn(), edge)
 
+    def _write_audit_event(self, conn: kuzu.Connection, event: dict[str, Any]) -> None:
+        """Create one audit event on the given connection. Append-only: CREATE,
+        never MERGE, so a colliding id fails loudly instead of overwriting."""
+        conn.execute(
+            """
+            CREATE (:AuditEvent {
+                id: $id,
+                event_type: $event_type,
+                subsystem: $subsystem,
+                new_id: $new_id,
+                old_id: $old_id,
+                timestamp: $timestamp,
+                metadata: $metadata,
+                tenant: $tenant
+            })
+            """,
+            parameters={
+                "id": event["id"],
+                "event_type": event["event_type"],
+                "subsystem": event["subsystem"],
+                "new_id": event.get("new_id"),
+                "old_id": event.get("old_id"),
+                "timestamp": event["timestamp"],
+                "metadata": json.dumps(event.get("metadata", {})),
+                "tenant": event.get("tenant"),
+            },
+        )
+
     def write_batch(
-        self, nodes: list[dict[str, Any]], edges: list[dict[str, Any]]
+        self,
+        nodes: list[dict[str, Any]],
+        edges: list[dict[str, Any]],
+        audit_events: list[dict[str, Any]] | None = None,
     ) -> None:
-        """Write nodes then edges atomically in one transaction.
+        """Write nodes, edges, and audit events atomically in one transaction.
 
         For multi-node structures (an episode = 3 nodes + edges) that must not
         be sheared by a mid-write failure. Rolls back on any error.
@@ -309,6 +359,8 @@ class KuzuBackend:
                 self._write_node(conn, node)
             for edge in edges:
                 self._write_edge(conn, edge)
+            for event in audit_events or []:
+                self._write_audit_event(conn, event)
             conn.execute("COMMIT")
         except Exception:
             try:
@@ -545,6 +597,66 @@ class KuzuBackend:
         )
         assert not isinstance(result, list)  # single statement -> one QueryResult
         return result.get_next()[0] if result.has_next() else 0
+
+    # --- Audit log ---
+
+    def query_audit_events(
+        self,
+        subject_id: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+        limit: int = 100,
+        *,
+        tenant: TenantFilter = ALL_TENANTS,
+    ) -> list[dict[str, Any]]:
+        """Timestamps are stored as ISO 8601 strings, so lexicographic
+        comparison orders them correctly (same convention as valid_from/
+        valid_until elsewhere in this backend).
+
+        Parameters are named ``$range_start``/``$range_end``, not ``$end``:
+        Kuzu's Cypher grammar reserves ``end`` (it doubles as the ``END``
+        keyword closing a ``CASE``), and a query binding it as a parameter
+        name fails to parse."""
+        where: list[str] = []
+        params: dict[str, Any] = {"lim": limit}
+        tenant_cond = _tenant_condition("a", tenant, params)
+        if tenant_cond is not None:
+            where.append(tenant_cond)
+        if subject_id is not None:
+            where.append("(a.new_id = $subject_id OR a.old_id = $subject_id)")
+            params["subject_id"] = subject_id
+        if start is not None:
+            where.append("a.timestamp >= $range_start")
+            params["range_start"] = start
+        if end is not None:
+            where.append("a.timestamp <= $range_end")
+            params["range_end"] = end
+        where_clause = f"WHERE {' AND '.join(where)}" if where else ""
+
+        result = self._conn().execute(
+            f"""
+            MATCH (a:AuditEvent)
+            {where_clause}
+            RETURN a.id, a.event_type, a.subsystem, a.new_id, a.old_id,
+                   a.timestamp, a.metadata, a.tenant
+            ORDER BY a.timestamp DESC
+            LIMIT $lim
+            """,
+            parameters=params,
+        )
+        return [self._row_to_audit_event(r) for r in self._collect_rows(result)]
+
+    def _row_to_audit_event(self, row: list) -> dict[str, Any]:
+        return {
+            "id": row[0],
+            "event_type": row[1],
+            "subsystem": row[2],
+            "new_id": row[3],
+            "old_id": row[4],
+            "timestamp": row[5],
+            "metadata": json.loads(row[6]) if isinstance(row[6], str) else row[6],
+            "tenant": row[7],
+        }
 
     # --- Vector similarity search ---
 

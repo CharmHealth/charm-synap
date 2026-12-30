@@ -112,6 +112,25 @@ class SQLiteBackend:
             CREATE INDEX IF NOT EXISTS idx_edges_source ON edges(source_id);
             CREATE INDEX IF NOT EXISTS idx_edges_target ON edges(target_id);
             CREATE INDEX IF NOT EXISTS idx_edges_type ON edges(relation_type);
+
+            -- No foreign keys to nodes/edges: an audit record must survive
+            -- deletion (eviction) of the node(s) it names (CH-760).
+            CREATE TABLE IF NOT EXISTS audit_log (
+                id TEXT PRIMARY KEY,
+                event_type TEXT NOT NULL,
+                subsystem TEXT NOT NULL,
+                new_id TEXT,
+                old_id TEXT,
+                timestamp TEXT NOT NULL,
+                metadata TEXT DEFAULT '{}',
+                tenant TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_audit_new_id ON audit_log(new_id);
+            CREATE INDEX IF NOT EXISTS idx_audit_old_id ON audit_log(old_id);
+            CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_log(timestamp);
+            CREATE INDEX IF NOT EXISTS idx_audit_tenant_timestamp
+                ON audit_log(tenant, timestamp);
         """)
         # Forward-migrate a store created before the tenant column existed
         # (see synap.tenancy). SQLite has no ADD COLUMN IF NOT EXISTS.
@@ -213,16 +232,44 @@ class SQLiteBackend:
         self._write_edge_row(edge)
         self._conn.commit()
 
+    def _write_audit_row(self, event: dict[str, Any]) -> None:
+        """Execute an audit event insert without committing (for batching).
+
+        Plain INSERT, never INSERT OR REPLACE: the write path is append-only,
+        so a colliding id (which should never happen — ids are random) fails
+        loudly instead of silently overwriting a prior record.
+        """
+        self._conn.execute(
+            """INSERT INTO audit_log
+               (id, event_type, subsystem, new_id, old_id, timestamp, metadata, tenant)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                event["id"],
+                event["event_type"],
+                event["subsystem"],
+                event.get("new_id"),
+                event.get("old_id"),
+                event["timestamp"],
+                json.dumps(event.get("metadata", {})),
+                event.get("tenant"),
+            ),
+        )
+
     @_synchronized
     def write_batch(
-        self, nodes: list[dict[str, Any]], edges: list[dict[str, Any]]
+        self,
+        nodes: list[dict[str, Any]],
+        edges: list[dict[str, Any]],
+        audit_events: list[dict[str, Any]] | None = None,
     ) -> None:
-        """Write nodes then edges atomically, committing once; roll back on error."""
+        """Write nodes, edges, and audit events atomically, one commit; roll back on error."""
         try:
             for node in nodes:
                 self._write_node_row(node)
             for edge in edges:
                 self._write_edge_row(edge)
+            for event in audit_events or []:
+                self._write_audit_row(event)
             self._conn.commit()
         except Exception:
             self._conn.rollback()
@@ -457,6 +504,48 @@ class SQLiteBackend:
                 break
 
         return results
+
+    @_synchronized
+    def query_audit_events(
+        self,
+        subject_id: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+        limit: int = 100,
+        *,
+        tenant: TenantFilter = ALL_TENANTS,
+    ) -> list[dict[str, Any]]:
+        query = "SELECT * FROM audit_log WHERE 1=1"
+        params: list[Any] = []
+        tenant_cond = _tenant_condition(tenant, params)
+        if tenant_cond is not None:
+            query += f" AND {tenant_cond}"
+        if subject_id is not None:
+            query += " AND (new_id = ? OR old_id = ?)"
+            params.extend([subject_id, subject_id])
+        if start is not None:
+            query += " AND timestamp >= ?"
+            params.append(start)
+        if end is not None:
+            query += " AND timestamp <= ?"
+            params.append(end)
+        query += " ORDER BY timestamp DESC LIMIT ?"
+        params.append(limit)
+
+        rows = self._conn.execute(query, params).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "event_type": r["event_type"],
+                "subsystem": r["subsystem"],
+                "new_id": r["new_id"],
+                "old_id": r["old_id"],
+                "timestamp": r["timestamp"],
+                "metadata": json.loads(r["metadata"]),
+                "tenant": r["tenant"],
+            }
+            for r in rows
+        ]
 
     @_synchronized
     def close(self) -> None:

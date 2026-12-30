@@ -88,6 +88,7 @@ async def provisioned():
                 await conn.execute("GRANT CREATE ON SCHEMA public TO PUBLIC")
             await conn.execute(f"DROP TABLE IF EXISTS {prefix}edges CASCADE")
             await conn.execute(f"DROP TABLE IF EXISTS {prefix}nodes CASCADE")
+            await conn.execute(f"DROP TABLE IF EXISTS {prefix}audit_log CASCADE")
             await conn.execute(f"DROP ROLE IF EXISTS {role}")
         await admin.close()
 

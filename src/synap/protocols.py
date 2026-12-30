@@ -5,8 +5,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from synap.tenancy import TenantFilter
-    from synap.types import DomainResult, MemoryEdge, MemoryNode, MemoryType
+    from synap.types import AuditEvent, DomainResult, MemoryEdge, MemoryNode, MemoryType
 
 
 class EmbeddingProvider(Protocol):
@@ -79,6 +81,15 @@ class StorageBackend(Protocol):
         *,
         tenant: TenantFilter = ...,
     ) -> list[dict[str, Any]]: ...
+    def query_audit_events(
+        self,
+        subject_id: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+        limit: int = 100,
+        *,
+        tenant: TenantFilter = ...,
+    ) -> list[dict[str, Any]]: ...
 
 
 class AsyncStorageBackend(Protocol):
@@ -134,6 +145,15 @@ class AsyncStorageBackend(Protocol):
         *,
         tenant: TenantFilter = ...,
     ) -> list[dict[str, Any]]: ...
+    async def query_audit_events(
+        self,
+        subject_id: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+        limit: int = 100,
+        *,
+        tenant: TenantFilter = ...,
+    ) -> list[dict[str, Any]]: ...
 
 
 class SemanticDomain(Protocol):
@@ -182,7 +202,10 @@ class GraphStore(Protocol):
     async def node_count(self, node_type: MemoryType | None = None) -> int: ...
     async def add_edge(self, edge: MemoryEdge) -> str: ...
     async def write_batch(
-        self, nodes: list[MemoryNode], edges: list[MemoryEdge]
+        self,
+        nodes: list[MemoryNode],
+        edges: list[MemoryEdge],
+        audit_events: list[AuditEvent] | None = None,
     ) -> None: ...
     async def remove_edge(self, edge_id: str) -> None: ...
     async def edge_count(self, relation_type: str | None = None) -> int: ...
@@ -215,3 +238,10 @@ class GraphStore(Protocol):
         node_type: MemoryType | None = None,
         limit: int = 10,
     ) -> list[MemoryNode]: ...
+    async def query_audit_events(
+        self,
+        subject_id: str | None = None,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        limit: int = 100,
+    ) -> list[AuditEvent]: ...

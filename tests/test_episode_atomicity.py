@@ -87,6 +87,7 @@ async def backend(request, tmp_path):
             async with pool.connection() as conn:
                 await conn.execute(f"DROP TABLE IF EXISTS {prefix}edges CASCADE")
                 await conn.execute(f"DROP TABLE IF EXISTS {prefix}nodes CASCADE")
+                await conn.execute(f"DROP TABLE IF EXISTS {prefix}audit_log CASCADE")
             await pool.close()
 
 
